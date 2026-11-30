@@ -1,11 +1,3 @@
 {
-  "$schema": "https://vercel.sh",
-  "functions": {
-    "api/index.py": {
-      "includeFiles": "public/**"
-    },
-    "backend/main.py": {
-      "includeFiles": "public/**"
-    }
-  }
+  "$schema": "https://vercel.sh"
 }
