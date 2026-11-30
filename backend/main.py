@@ -4,8 +4,16 @@ from fastapi import FastAPI, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 
-from config import TAGS_METADATA, logger, supabase
+from config import logger, supabase
 from routes import auth, requests, sync
+
+TAGS_METADATA = [
+    {"name": "System", "description": "Service health check and monitoring."},
+    {"name": "Auth", "description": "Authentication, registration, and Bearer token issuance."},
+    {"name": "Requests (CRUD)", "description": "Protected CRUD routes (**POST**, **GET**, **PATCH**, **DELETE**)."},
+    {"name": "State", "description": "Full state sync endpoints for the DocuTrack PWA frontend."},
+    {"name": "Files", "description": "Private Supabase Storage uploads and signed URLs."},
+]
 
 app = FastAPI(
     title="DocuTrack API",
