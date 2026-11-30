@@ -1,9 +1,16 @@
 {
   "$schema": "https://vercel.sh",
-  "rewrites": [
-    { "source": "/api/(.*)", "destination": "/api/index.py" },
-    { "source": "/docs", "destination": "/api/index.py" },
-    { "source": "/redoc", "destination": "/api/index.py" },
-    { "source": "/openapi.json", "destination": "/api/index.py" }
+  "functions": {
+    "api/index.py": {
+      "includeFiles": "public/**"
+    }
+  },
+  "routes": [
+    { "src": "/api/(.*)", "dest": "/api/index.py" },
+    { "src": "/docs", "dest": "/api/index.py" },
+    { "src": "/redoc", "dest": "/api/index.py" },
+    { "src": "/openapi.json", "dest": "/api/index.py" },
+    { "handle": "filesystem" },
+    { "src": "/(.*)", "dest": "/public/index.html" }
   ]
 }
