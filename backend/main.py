@@ -1,10 +1,12 @@
 import time
 import uuid
 import os
-from fastapi.staticfiles import StaticFiles
 from fastapi import FastAPI, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
+from pathlib import Path
+from fastapi.responses import FileResponse, JSONResponse
+from fastapi.staticfiles import StaticFiles
 
 from config import logger, supabase
 from routes import auth, requests, sync
@@ -73,3 +75,33 @@ if not os.path.isdir(STATIC_DIR):
 
 if os.path.isdir(STATIC_DIR):
     app.mount("/", StaticFiles(directory=STATIC_DIR, html=True), name="static")
+
+# Resolve public/ across both local runs and Vercel's /var/task bundle
+_HERE = Path(__file__).resolve().parent
+_CANDIDATES = [
+    _HERE.parent / "public",
+    _HERE.parent / "frontend",
+    Path.cwd() / "public",
+    Path.cwd() / "frontend",
+    Path("/var/task/public"),
+]
+STATIC_DIR = next((p for p in _CANDIDATES if p.is_dir()), None)
+
+
+@app.get("/", include_in_schema=False)
+def serve_index():
+    if STATIC_DIR and (STATIC_DIR / "index.html").is_file():
+        return FileResponse(STATIC_DIR / "index.html")
+    return JSONResponse(
+        status_code=404,
+        content={
+            "detail": "Frontend folder not found in bundle",
+            "cwd": str(Path.cwd()),
+            "here": str(_HERE),
+            "root_contents": [p.name for p in Path.cwd().iterdir()],
+        },
+    )
+
+
+if STATIC_DIR:
+    app.mount("/", StaticFiles(directory=str(STATIC_DIR)), name="static")
