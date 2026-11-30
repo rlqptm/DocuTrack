@@ -63,3 +63,25 @@ def health_check():
 app.include_router(auth.router)
 app.include_router(requests.router)
 app.include_router(sync.router)
+
+from pathlib import Path
+from fastapi.responses import FileResponse
+from fastapi.staticfiles import StaticFiles
+
+_PUBLIC = next(
+    (p for p in [
+        Path(__file__).resolve().parent.parent / "public",
+        Path.cwd() / "public",
+        Path("/var/task/public"),
+    ] if p.is_dir()),
+    None,
+)
+
+@app.get("/", include_in_schema=False)
+def serve_root():
+    if _PUBLIC and (_PUBLIC / "index.html").is_file():
+        return FileResponse(_PUBLIC / "index.html")
+    return {"detail": "index.html not found", "cwd": str(Path.cwd())}
+
+if _PUBLIC:
+    app.mount("/", StaticFiles(directory=str(_PUBLIC)), name="static")
