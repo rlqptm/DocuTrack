@@ -1,23 +1,11 @@
 import time
 import uuid
-import os
 from fastapi import FastAPI, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
-from pathlib import Path
-from fastapi.responses import FileResponse, JSONResponse
-from fastapi.staticfiles import StaticFiles
 
-from config import logger, supabase
+from config import TAGS_METADATA, logger, supabase
 from routes import auth, requests, sync
-
-TAGS_METADATA = [
-    {"name": "System", "description": "Service health check and monitoring."},
-    {"name": "Auth", "description": "Authentication, registration, and Bearer token issuance."},
-    {"name": "Requests (CRUD)", "description": "Protected CRUD routes (**POST**, **GET**, **PATCH**, **DELETE**)."},
-    {"name": "State", "description": "Full state sync endpoints for the DocuTrack PWA frontend."},
-    {"name": "Files", "description": "Private Supabase Storage uploads and signed URLs."},
-]
 
 app = FastAPI(
     title="DocuTrack API",
@@ -67,41 +55,3 @@ def health_check():
 app.include_router(auth.router)
 app.include_router(requests.router)
 app.include_router(sync.router)
-
-BASE_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-STATIC_DIR = os.path.join(BASE_DIR, "public")
-if not os.path.isdir(STATIC_DIR):
-    STATIC_DIR = os.path.join(BASE_DIR, "frontend")
-
-if os.path.isdir(STATIC_DIR):
-    app.mount("/", StaticFiles(directory=STATIC_DIR, html=True), name="static")
-
-# Resolve public/ across both local runs and Vercel's /var/task bundle
-_HERE = Path(__file__).resolve().parent
-_CANDIDATES = [
-    _HERE.parent / "public",
-    _HERE.parent / "frontend",
-    Path.cwd() / "public",
-    Path.cwd() / "frontend",
-    Path("/var/task/public"),
-]
-STATIC_DIR = next((p for p in _CANDIDATES if p.is_dir()), None)
-
-
-@app.get("/", include_in_schema=False)
-def serve_index():
-    if STATIC_DIR and (STATIC_DIR / "index.html").is_file():
-        return FileResponse(STATIC_DIR / "index.html")
-    return JSONResponse(
-        status_code=404,
-        content={
-            "detail": "Frontend folder not found in bundle",
-            "cwd": str(Path.cwd()),
-            "here": str(_HERE),
-            "root_contents": [p.name for p in Path.cwd().iterdir()],
-        },
-    )
-
-
-if STATIC_DIR:
-    app.mount("/", StaticFiles(directory=str(STATIC_DIR)), name="static")
