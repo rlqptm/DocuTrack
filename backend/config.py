@@ -25,3 +25,11 @@ if not SUPABASE_URL or not SUPABASE_KEY:
     logger.warning("SUPABASE_URL or SUPABASE_SERVICE_ROLE_KEY is missing in environment variables.")
 
 supabase: Client = create_client(SUPABASE_URL, SUPABASE_KEY)
+
+TAGS_METADATA = [
+    {"name": "System", "description": "Service health check and monitoring."},
+    {"name": "Auth", "description": "Authentication, registration, and Bearer token issuance."},
+    {"name": "Requests (CRUD)", "description": "Protected CRUD routes (**POST**, **GET**, **PATCH**, **DELETE**)."},
+    {"name": "State", "description": "Full state sync endpoints for the DocuTrack PWA frontend."},
+    {"name": "Files", "description": "Private Supabase Storage uploads and signed URLs."},
+]
