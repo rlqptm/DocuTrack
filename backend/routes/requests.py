@@ -1,67 +1,99 @@
 import secrets
 import time
 from typing import Any, Dict, List, Optional
-from fastapi import APIRouter, Depends, HTTPException
+
+from fastapi import APIRouter, Depends, HTTPException, status
 
 from config import logger, supabase
-from schemas import RequestCreatePayload, RequestPatchPayload, RequestRecord, to_api_request, to_db_request
+from schemas import RequestCreatePayload, RequestPatchPayload, RequestRecord, to_api_request
 from security import verify_bearer_token
 
-router = APIRouter(
-    prefix="/api/requests",
-    tags=["Requests (CRUD)"],
-    dependencies=[Depends(verify_bearer_token)],
-)
+router = APIRouter(prefix="/api/requests", tags=["Requests (CRUD)"])
 
 
-@router.get("", response_model=List[RequestRecord], summary="GET all document requests")
+def _require_admin(claims: Dict[str, Any]):
+    if claims.get("role") != "admin":
+        logger.warning(f"403 Forbidden: Non-admin user sub={claims.get('sub')} attempted admin-only action")
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Registrar (admin) privileges required for this action.",
+        )
+
+
+@router.get("", response_model=List[RequestRecord], summary="GET requests (filtered by role)")
 def list_requests(status_filter: Optional[str] = None, claims: Dict[str, Any] = Depends(verify_bearer_token)):
-    """Retrieve all document requests, optionally filtered by status."""
-    logger.info(f"[EXTERNAL:SUPABASE] GET requests by sub={claims['sub']} filter={status_filter}")
+    """Admins see all requests; students only see their own requests."""
     query = supabase.table("requests").select("*")
+    if claims.get("role") != "admin":
+        query = query.eq("uid", claims["sub"])
     if status_filter:
         query = query.eq("status", status_filter)
+    logger.info(f"[EXTERNAL:SUPABASE] GET requests role={claims.get('role')} sub={claims['sub']}")
     return [to_api_request(r) for r in query.execute().data]
 
 
-@router.get("/{request_id}", response_model=RequestRecord, summary="GET a document request by ID")
+@router.get("/{request_id}", response_model=RequestRecord, summary="GET a request by ID (owner or admin)")
 def get_request(request_id: str, claims: Dict[str, Any] = Depends(verify_bearer_token)):
-    """Retrieve a single document request by its tracking ID."""
-    logger.info(f"[EXTERNAL:SUPABASE] GET request id={request_id} by sub={claims['sub']}")
+    """Retrieve a single request if the caller is the owner or an admin."""
     row = next(iter(supabase.table("requests").select("*").eq("id", request_id).execute().data), None)
     if not row:
         raise HTTPException(status_code=404, detail=f"Request '{request_id}' not found.")
+    if claims.get("role") != "admin" and row["uid"] != claims["sub"]:
+        logger.warning(f"403 Forbidden: User sub={claims['sub']} tried to read request id={request_id}")
+        raise HTTPException(status_code=403, detail="You do not have permission to view this request.")
     return to_api_request(row)
 
 
 @router.post("", response_model=RequestRecord, status_code=201, summary="POST a new document request")
 def create_request(payload: RequestCreatePayload, claims: Dict[str, Any] = Depends(verify_bearer_token)):
-    """Create a new document request record in Supabase."""
+    """Create a new request. Students may only create requests under their own user ID."""
+    if claims.get("role") != "admin" and payload.uid != claims["sub"]:
+        logger.warning(f"403 Forbidden: Student sub={claims['sub']} tried to create request for uid={payload.uid}")
+        raise HTTPException(status_code=403, detail="You can only submit requests for your own account.")
+
     req_id = payload.id or f"DT-{time.strftime('%Y')}-{secrets.token_hex(3).upper()}"
     history = payload.history or [{"status": payload.status, "at": int(time.time() * 1000)}]
-    db_row = to_db_request({**payload.model_dump(), "id": req_id, "history": history})
-
+    db_row = {
+        "id": req_id,
+        "uid": payload.uid,
+        "student_name": payload.studentName,
+        "student_no": payload.studentNo,
+        "doc_id": payload.docId,
+        "type": payload.type,
+        "purpose": payload.purpose,
+        "copies": payload.copies,
+        "price": payload.price,
+        "days": payload.days,
+        "reqs": payload.reqs,
+        "files": payload.files,
+        "status": payload.status,
+        "history": history,
+    }
     logger.info(f"[EXTERNAL:SUPABASE] POST request id={req_id} by sub={claims['sub']}")
     try:
         res = supabase.table("requests").insert(db_row).execute()
     except Exception as exc:
         logger.error(f"[EXTERNAL:SUPABASE] Insert failed id={req_id}: {exc}")
         raise HTTPException(status_code=400, detail=f"Could not create request: {exc}")
-
     created = next(iter(res.data), None)
     if not created:
         raise HTTPException(status_code=400, detail="Request was not saved.")
     return to_api_request(created)
 
 
-@router.patch("/{request_id}", response_model=RequestRecord, summary="PATCH a document request")
-def update_request(
-    request_id: str, payload: RequestPatchPayload, claims: Dict[str, Any] = Depends(verify_bearer_token)
-):
-    """Partially update an existing document request (e.g., status, pickup schedule, or denial reason)."""
+@router.patch("/{request_id}", response_model=RequestRecord, summary="PATCH a request (role-restricted)")
+def update_request(request_id: str, payload: RequestPatchPayload, claims: Dict[str, Any] = Depends(verify_bearer_token)):
+    """Admins can update any field; students can only update purpose/files on their own request."""
     existing = next(iter(supabase.table("requests").select("*").eq("id", request_id).execute().data), None)
     if not existing:
         raise HTTPException(status_code=404, detail=f"Request '{request_id}' not found.")
+
+    is_admin = claims.get("role") == "admin"
+    if not is_admin:
+        if existing["uid"] != claims["sub"]:
+            raise HTTPException(status_code=403, detail="You cannot modify another student's request.")
+        if payload.status is not None or payload.denyReason is not None:
+            raise HTTPException(status_code=403, detail="Only registrar admins can approve, deny, or change status.")
 
     updates: Dict[str, Any] = {}
     if payload.purpose is not None:
@@ -76,22 +108,21 @@ def update_request(
         updates["files"] = payload.files
     if payload.status is not None and payload.status != existing["status"]:
         updates["status"] = payload.status
-        updates["history"] = list(existing.get("history") or []) + [
-            {"status": payload.status, "at": int(time.time() * 1000)}
-        ]
+        updates["history"] = list(existing.get("history") or []) + [{"status": payload.status, "at": int(time.time() * 1000)}]
 
     if not updates:
         return to_api_request(existing)
 
-    logger.info(f"[EXTERNAL:SUPABASE] PATCH request id={request_id} by sub={claims['sub']} fields={list(updates.keys())}")
+    logger.info(f"[EXTERNAL:SUPABASE] PATCH request id={request_id} role={claims.get('role')} sub={claims['sub']}")
     res = supabase.table("requests").update(updates).eq("id", request_id).execute()
     return to_api_request(next(iter(res.data), existing))
 
 
-@router.delete("/{request_id}", summary="DELETE a document request")
+@router.delete("/{request_id}", summary="DELETE a document request (admin only)")
 def delete_request(request_id: str, claims: Dict[str, Any] = Depends(verify_bearer_token)):
-    """Delete a document request from Supabase by ID."""
-    logger.info(f"[EXTERNAL:SUPABASE] DELETE request id={request_id} by sub={claims['sub']}")
+    """Permanently delete a request record. Restricted to registrar (admin) tokens."""
+    _require_admin(claims)
+    logger.info(f"[EXTERNAL:SUPABASE] DELETE request id={request_id} by admin sub={claims['sub']}")
     if not supabase.table("requests").select("id").eq("id", request_id).execute().data:
         raise HTTPException(status_code=404, detail=f"Request '{request_id}' not found.")
     supabase.table("requests").delete().eq("id", request_id).execute()
