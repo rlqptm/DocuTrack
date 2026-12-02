@@ -102,7 +102,7 @@ async function recoverAccount() {
 }
 
 // Shared UI components and navigation
-const {prepareDialog, preserveFocus, navigationLinks, themeToggle, icon: uiIcon, buttonLoading, showToast, confirmDialog, badge: uiBadge, statCard, enhanceUI, initUI} = (() => {
+const {prepareDialog, preserveFocus, navigationLinks, themeToggle, icon: uiIcon, spinner, skeleton, buttonLoading, showToast, confirmDialog, badge: uiBadge, statCard, enhanceUI, initUI} = (() => {
 const navigationItems=[
   ['#/','Dashboard','grid'],['#/docs','Documents','document'],
   ['#/pickups','Pickups','calendar'],['#/alerts','Alerts','bell'],['#/account','Account','person']
@@ -210,26 +210,27 @@ function initUI(){
 }
 
 // UI preferences do not read or change account/request storage.
-const resolveTheme = (preference,systemDark,screen='app') => screen==='auth'?'light':preference==='light'||preference==='dark'?preference:systemDark?'dark':'light';
+const resolveTheme = (preference,screen='app') => screen==='auth'?'light':preference==='dark'?'dark':'light';
 function browserStorage(){try{return globalThis.localStorage}catch{return null}}
 function readUIPreferences(storage=browserStorage()) {
   let theme,sidebar;try{theme=storage?.getItem('docutrack:theme');sidebar=storage?.getItem('docutrack:sidebar')}catch{}
-  return {theme:['light','dark'].includes(theme)?theme:'system',collapsed:sidebar==='collapsed'};
+  return {theme:['light','dark'].includes(theme)?theme:'light',collapsed:sidebar==='collapsed'};
 }
 function saveUIPreference(key,value,storage=browserStorage()) {
   try{if(!storage)return false;storage.setItem('docutrack:'+key,value);return true}catch{return false}
 }
 let preferences=readUIPreferences();
-let systemTheme;
 function applyTheme(){
-  document.documentElement.dataset.theme=resolveTheme(preferences.theme,systemTheme?.matches,document.getElementById('app')?.dataset.screen||'auth');
+  document.documentElement.dataset.theme=resolveTheme(preferences.theme,document.getElementById('app')?.dataset.screen||'auth');
   document.documentElement.dataset.sidebar=preferences.collapsed?'collapsed':'expanded';
   syncPreferenceControls();
 }
 function themeToggle(){return `<button type="button" class="theme-toggle ui-button ui-button--secondary" data-ui="theme-toggle" aria-label="Switch theme" aria-pressed="false">${icon('moon')}</button>`}
-function navigationLinks({active='#/',unread=0}={}) {
+function navigationLinks({active='#/',unread=0,student=false}={}) {
   const count=Math.max(0,Math.floor(Number(unread)||0));
   return navigationItems.map(([route,label,name])=>{
+    if(student && route==='#/')label='My requests';
+    if(route==='#/alerts')label='Updates';
     const selected=route===active,alerts=route==='#/alerts',description=label+(alerts&&count?`, ${count} unread`:'');
     return `<a href="${route}"${selected?' aria-current="page"':''} class="nav-item${selected?' on':''}" aria-label="${description}" data-tooltip="${description}"><span class="ind">${icon(name)}${alerts&&count?`<span class="nav-unread" aria-hidden="true">${count>99?'99+':count}</span>`:''}</span><span class="nav-item-label">${label}</span></a>`;
   }).join('');
@@ -242,8 +243,7 @@ function syncPreferenceControls(){
   document.querySelectorAll('[data-ui="sidebar-toggle"]').forEach(control=>{const text=preferences.collapsed?'Expand sidebar':'Collapse sidebar';control.innerHTML=icon(preferences.collapsed?'expand':'collapse')+`<span class="nav-item-label">${text}</span>`;control.setAttribute('aria-expanded',String(!preferences.collapsed));control.setAttribute('aria-label',text);control.dataset.tooltip=text});
 }
 function initPreferences(){
-  systemTheme=window.matchMedia('(prefers-color-scheme: dark)');applyTheme();
-  systemTheme.addEventListener('change',()=>{if(preferences.theme==='system')applyTheme()});
+  applyTheme();
   document.addEventListener('click',event=>{
     const control=event.target.closest('[data-ui]');if(!control)return;
     if(control.dataset.ui==='theme-toggle'||control.dataset.ui==='theme-choice'){
@@ -341,7 +341,7 @@ function positionFeedback(openPanel){
   if(panel){const trigger=document.querySelector('[popovertarget="student-notifications"]');const width=parseFloat(getComputedStyle(panel).width)||innerWidth-gap*4;const right=Math.max(gap*2,Math.min(innerWidth-width-gap*2,innerWidth-(trigger?.getBoundingClientRect().right||innerWidth-gap*2)));panel.style.top=top+'px';panel.style.right=right+'px';panel.style.bottom='auto';panel.style.maxHeight=available+'px'}
 }
 
-return {prepareDialog, preserveFocus, navigationLinks, themeToggle, icon, buttonLoading, showToast, confirmDialog, badge, statCard, enhanceUI, initUI};
+return {prepareDialog, preserveFocus, navigationLinks, themeToggle, icon, spinner, skeleton, buttonLoading, showToast, confirmDialog, badge, statCard, enhanceUI, initUI};
 })();
 
 // Application screens, routes and actions
@@ -414,6 +414,8 @@ async function loadLocal() {
 }
 const store = {
   async save() {
+    const finish = beginSaveFeedback();
+    let success = false;
     try {
       const { catalog, requests, notifs, pickup } = S;
       const res = await fetch(`${API_BASE}/api/state`, {
@@ -422,8 +424,9 @@ const store = {
         body: JSON.stringify({ catalog, requests, notifs, pickup })
       });
       if (!res.ok) throw new Error('Failed to save changes to server.');
-      return true;
-    } catch (e) { toast(e.message, 'error'); throw e; }
+      success = true; return true;
+    } catch (e) { toast(e.message, 'error', () => store.save().catch(()=>{})); throw e; }
+    finally { finish(success); }
   },
   async putFile(file, rq, requestId) {
     const error = validate(file, rq);
@@ -446,7 +449,49 @@ const store = {
     return attachments.length === 1 ? attachments.at(0) : { ...attachments.at(0), attachments };
   }
 };
+// Loading placeholders represent pending data, never an empty request list.
+function showBootLoading() {
+  let user;
+  try { user = JSON.parse(sessionStorage.getItem('docutrack:user')); } catch {}
+  app.dataset.loading = 'true';
+  app.dataset.screen = user ? 'app' : 'auth';
+  const title = user ? (user.role === 'admin' ? 'Loading registrar dashboard' : 'Loading your requests') : 'Opening DocuTrack';
+  app.innerHTML = `<main id="main-content" class="boot-main" tabindex="-1"><div class="boot-brand">${brand()}</div><section class="loading-workspace" ${user ? 'data-loading-dashboard' : ''} role="status" aria-live="polite" aria-busy="true"><div class="loading-caption">${spinner('large', null)}<div><h1>${title}</h1><p>${user ? 'Getting your latest requests and updates. Please wait.' : 'Connecting to the document portal. Please wait.'}</p></div></div>${user ? `<div class="loading-stats" aria-hidden="true">${[1,2,3].map(()=>'<div class="loading-stat"><span class="skeleton skeleton-number"></span><span class="skeleton"></span></div>').join('')}</div><div class="loading-list" aria-hidden="true"><span class="skeleton skeleton-heading"></span>${skeleton('queue',3)}</div>` : ''}</section></main>`;
+  enhanceUI(app);
+}
+function showBootError(error) {
+  delete app.dataset.loading;
+  app.dataset.screen = 'auth';
+  app.innerHTML = `<main id="main-content" class="boot-main" tabindex="-1"><div class="boot-brand">${brand()}</div><section class="connection-error" role="alert"><span class="document-symbol">${uiIcon('error')}</span><h1>Couldn’t load DocuTrack</h1><p>Check your internet connection and try again. If the problem continues, contact the registrar.</p><p class="note">${esc(error.message)}</p><button type="button" class="primary" data-act="retry-load">Try again</button></section></main>`;
+  enhanceUI(app);
+}
+let pendingSaves = 0, saveFailed = false, saveMessage = '', saveFeedbackTimer;
+function saveFeedbackMarkup() {
+  return pendingSaves ? `${spinner('small',null)}<span>Saving changes…</span>` : saveMessage ? `${uiIcon(saveFailed ? 'error' : 'check')}<span>${saveMessage}</span>` : '';
+}
+function refreshSaveFeedback() {
+  const node = app.querySelector('[data-save-feedback]');
+  if (node) { node.innerHTML = saveFeedbackMarkup(); node.hidden = !pendingSaves && !saveMessage; node.dataset.failed = String(saveFailed); }
+}
+function beginSaveFeedback() {
+  if (!pendingSaves) saveFailed = false;
+  pendingSaves++; saveMessage = ''; clearTimeout(saveFeedbackTimer); refreshSaveFeedback();
+  return success => {
+    if (!success) saveFailed = true;
+    pendingSaves--;
+    if (!pendingSaves) {
+      saveMessage = saveFailed ? 'Changes could not be saved.' : 'All changes saved';
+      if (!saveFailed) {
+        app.querySelectorAll('[data-save-failed]').forEach(node=>{node.textContent='Saved';delete node.dataset.saveFailed});
+        saveFeedbackTimer = setTimeout(()=>{saveMessage='';refreshSaveFeedback()},4000);
+      }
+    }
+    refreshSaveFeedback();
+  };
+}
+
 async function boot() {
+  ready = false; showBootLoading();
   try {
     S = blank(); await loadLocal();
     const savedUser = sessionStorage.getItem('docutrack:user');
@@ -455,7 +500,7 @@ async function boot() {
     ready = true; remind(); render(); pushNew();
   } catch (e) {
     ready = false;
-    app.innerHTML = `<main><p class="err">${esc(e.message)}</p><p>Check your FastAPI server connection and reload.</p></main>`;
+    showBootError(e);
   }
 }
 function signIn(user) {
@@ -546,15 +591,15 @@ function adminList() {
 }
 function adminDash() {
   const chip = (k, label, n) => `<button type="button" class="chip ${aFilter === k ? 'on' : ''}" data-act="flt" data-v="${k}">${label}<b>${n}</b></button>`;
-  const chips = chip('All', 'All', S.requests.length) +
+  const chips = chip('All', 'All requests', S.requests.length) +
     Object.entries(FILTERS).map(([k, [label, st]]) => chip(k, label, S.requests.filter(r => st.includes(r.status)).length)).join('');
   const todo = S.requests.filter(r => FILTERS.Review[1].includes(r.status)).length;
   const seg = (v, label) => `<button type="button" class="${aGroup === v ? 'on' : ''}" data-act="grp" data-v="${v}">${label}</button>`;
-    return `<div class="queue-panel"><section class="workspace-intro"><div><p class="desk-label">The registrar's desk</p><h2>Every request, accounted for.</h2><p>${todo ? `${todo} request${todo === 1 ? '' : 's'} to review` : 'Nothing waiting for review'}</p></div>
+    return `<div class="queue-panel"><section class="workspace-intro"><div><p class="desk-label">Request management</p><h2>Keep every request moving.</h2><p>${todo ? `${todo} request${todo === 1 ? '' : 's'} to review` : 'Nothing waiting for review'}</p></div>
       ${todo ? '<button type="button" class="btn" data-act="next">Review next</button>' : ''}</section>
     <section class="register-metrics" aria-label="Request overview">${statCard('To review',todo,'info')}${statCard('In preparation',S.requests.filter(r => ['Approved','Processing'].includes(r.status)).length,'warning')}${statCard('Ready for pickup',S.requests.filter(r => r.status === 'Ready for pickup').length,'success')}</section>
     <div class="register-heading"><h2>Request register</h2><span class="meta">${S.requests.length} total requests</span></div>
-    <div class="chips" aria-label="Filter requests">${chips}</div>
+    <div class="chips" role="group" aria-label="Filter requests by status">${chips}</div>
     <label for="asearch">Search requests</label><input id="asearch" type="search" placeholder="Search name, student number, or ID" value="${esc(aQuery)}">
     <div class="seg">${seg('day', 'By day')}${seg('week', 'By week')}</div>
     <div id="alist">${adminList()}</div></div>`;
@@ -624,9 +669,9 @@ function editPickup(t) {
     P[k] = t.value;
   } else if (k === 'limit') P.limit = Math.min(500, Math.max(1, Math.floor(Number(t.value)) || 1));
   const moved = reflow();
-  store.save();
+  const saved = store.save();
   if (moved) render();
-  toast(moved ? `Saved. ${moved} pickup${moved === 1 ? '' : 's'} moved to another day.` : 'Saved');
+  return saved.then(()=>toast(moved ? `Saved. ${moved} pickup${moved === 1 ? '' : 's'} moved to another day.` : 'Saved'));
 }
 
 function notify(text, to, rid) {
@@ -641,6 +686,65 @@ function setStatus(r, status, msg) {
   if (msg) notify(msg, 'student', r.id);
 }
 
+// Student receipt acknowledgment is browser-local until a backend endpoint is added.
+function canConfirmReceipt(request, user) {
+  return Boolean(request && user?.role === 'student' && user.uid && request.uid === user.uid && request.studentNo === user.studentNo && request.status === 'Released');
+}
+const receiptKey = (request, user) => 'docutrack:received:' + JSON.stringify([user.uid, request.id]);
+function receiptAcknowledgedAt(request, user) {
+  if (!canConfirmReceipt(request, user)) return null;
+  try {
+    const at = Number(localStorage.getItem(receiptKey(request, user)));
+    return at > 0 && Number.isFinite(new Date(at).getTime()) ? at : null;
+  } catch { return null; }
+}
+function confirmReceipt(request, user) {
+  if (!canConfirmReceipt(request, user)) throw new Error('Only the student can acknowledge their released document.');
+  const previous = receiptAcknowledgedAt(request, user);
+  if (previous) return previous;
+  const at = Date.now();
+  localStorage.setItem(receiptKey(request, user), String(at));
+  return at;
+}
+function receiptPanel(request) {
+  if (!canConfirmReceipt(request, S.user)) return '';
+  const at = receiptAcknowledgedAt(request, S.user);
+  return `<section class="card receipt-panel" aria-labelledby="receipt-heading"><h2 id="receipt-heading">Document receipt</h2>
+    ${at ? `${uiBadge('Receipt confirmed', 'success')}<p role="status">You confirmed receipt on ${fmt(at)}.</p>` : `<p>The registrar has marked this document as released. If you have collected it, you can acknowledge receipt below.</p><button type="button" class="primary" data-act="confirm-received" data-id="${esc(request.id)}">Confirm received</button>`}
+    <p class="note">Saved only on this browser. This acknowledgment does not change the registrar’s release record.</p></section>`;
+}
+
+function requestGuidance(request, admin=false) {
+  if (admin) {
+    const staffMessages = {
+      Submitted: 'Open supporting files to review the student’s requirements.',
+      'Under review': 'Review supporting files and verify each required file before approving the request.',
+      'Action needed': 'Waiting for the student to replace the returned files. Review the new uploads when they arrive.',
+      Approved: 'Start preparing the document, then mark the request as Processing.',
+      Processing: 'Mark the request as Ready for pickup when the document is prepared.',
+      'Ready for pickup': 'Check the pickup schedule. Mark as Released after handing over the document.',
+      Released: 'This request is closed. Its collection is recorded in the request progress.',
+      Denied: 'This request was denied. The student can read the reason in their request.',
+      Cancelled: 'This request is cancelled and no longer needs processing.'
+    };
+    return staffMessages[request.status] || 'Review the request details before taking an action.';
+  }
+  const messages = {
+    Submitted: 'Your request is in the queue. The registrar will review your requirements.',
+    'Under review': 'The registrar is checking your requirements. Check Updates for any questions.',
+    'Action needed': 'Review the registrar’s notes and upload the requested replacement files.',
+    Approved: 'Your request is approved and waiting for document preparation.',
+    Processing: 'Your document is being prepared. Check back for a pickup update.',
+    Released: 'Your document has been collected. You can find this request in History.',
+    Denied: 'Read the registrar’s reason before starting another request.',
+    Cancelled: 'This request is cancelled. You can start a new one when you need it.'
+  };
+  if (request.status === 'Ready for pickup') return request.pickup
+    ? 'Check your pickup date and bring a valid ID when collecting your document.'
+    : 'Your document is ready. A pickup date will be assigned when a day is available.';
+  return messages[request.status] || 'Open the request for details or contact the registrar for help.';
+}
+
 function badge(s) {
   const type = ['Action needed', 'Denied', ...BAD].includes(s) ? 'error'
     : ['Approved', 'Ready for pickup', 'Verified'].includes(s) ? 'success'
@@ -652,7 +756,7 @@ function card(r) {
   return `<a class="card request-card" href="#/r/${r.id}"><span class="request-icon">${ICON.doc}</span><div class="request-content">
     <div class="row"><span class="name">${esc(r.type)}</span>${badge(r.status)}</div>
     <div class="meta">${esc(r.id)}${isAdmin() ? ' &middot; ' + esc(r.studentName) : ''}</div>
-    <div class="request-bottom"><span class="meta">${fmt(r.history[0].at)}</span><span class="text-link">View request</span></div>
+    <p class="request-guidance">${esc(requestGuidance(r, isAdmin()))}</p>${r.status === 'Ready for pickup' && r.pickup ? `<p class="pickup-date">${ICON.event}<strong>Pickup: ${esc(fmtPickup(r.pickup, true))}</strong></p>` : ''}<div class="request-bottom"><span class="meta">Submitted ${fmt(r.history[0].at)}</span><span class="text-link">${isAdmin() ? 'Review request' : 'Track request'}</span></div>
   </div></a>`;
 }
 
@@ -700,17 +804,17 @@ function shell(title, body, tab) {
   const student = !isAdmin();
   const n = myNotifs().filter(x => !x.read).length;
   const current = tab === '#/new' ? '#/docs' : tab === '#/history' ? '#/' : tab;
-  const tabs = navigationLinks({active:current,unread:n});
-  const descriptions = {'#/':'Your requests and next steps, in one place.','#/docs':'Browse documents and their requirements.','#/pickups':'See document collections and pickup dates.','#/alerts':'Updates about your requests and collections.','#/account':'Your details, password and device preferences.'};
-  const description = descriptions[current] || 'Review details and choose your next step.';
+  const tabs = navigationLinks({active:current,unread:n,student});
+  const descriptions = {'#/':'Your requests and next steps, in one place.','#/docs':'Browse documents and their requirements.','#/pickups':'See document collections and pickup dates.','#/alerts':'Updates about your requests and collections.','#/account':'Manage your profile, password and notification preferences.'};
+  const description = current === '#/' && !student ? 'Review incoming requests and keep students informed.' : descriptions[current] || 'Review details and choose your next step.';
   const back = /^#\/(r\/|docs\/|fees$|schedule$|book\/)/.test(location.hash);
-  const notifications = `<aside id="student-notifications" class="student-notifications" popover aria-label="Notifications"><h2>Notifications</h2>${myNotifs().length ? myNotifs().slice(0, 6).map(item => `<${item.rid ? 'a' : 'p'} class="notification-row" ${item.rid ? `href="#/r/${esc(item.rid)}"` : ''}>${!item.read ? '<span class="notification-unread">Unread</span>' : ''}<span>${esc(item.text)}</span><time class="meta" datetime="${new Date(item.at).toISOString()}">${fmt(item.at)}</time></${item.rid ? 'a' : 'p'}>`).join('') : '<p class="notification-empty">No notifications yet.</p>'}<a class="text-link notification-all" href="#/alerts">View all alerts</a></aside>`;
+  const notifications = `<aside id="student-notifications" class="student-notifications" popover aria-label="Notifications"><h2>Notifications</h2>${myNotifs().length ? myNotifs().slice(0, 6).map(item => `<${item.rid ? 'a' : 'p'} class="notification-row" ${item.rid ? `href="#/r/${esc(item.rid)}"` : ''}>${!item.read ? '<span class="notification-unread">Unread</span>' : ''}<span>${esc(item.text)}</span><time class="meta" datetime="${new Date(item.at).toISOString()}">${fmt(item.at)}</time></${item.rid ? 'a' : 'p'}>`).join('') : '<p class="notification-empty">No notifications yet.</p>'}<a class="text-link notification-all" href="#/alerts">View all updates</a></aside>`;
   return `<header class="top workspace-header${student ? ' student-header' : ''}" data-workspace>
     ${back ? `<button class="back" data-act="back" aria-label="Back">${ICON.back}</button>` : ''}
     <div class="student-mobile-brand">${brand()}</div>
-    <div class="page-heading"><p class="workspace-label">${student ? 'Student services' : 'Registrar workspace'}</p><h1>${esc(title)}</h1><p class="page-description">${esc(description)}</p></div>
+    <div class="page-heading"><p class="workspace-label">${student ? 'Student services' : 'Registrar workspace'}</p><h1>${esc(title)}</h1><p class="page-description">${esc(description)}</p><p class="save-feedback" data-save-feedback role="status" aria-live="polite" ${!pendingSaves && !saveMessage ? 'hidden' : ''}>${saveFeedbackMarkup()}</p></div>
     <div class="header-account"><span class="avatar desktop-avatar" aria-hidden="true">${esc(S.user.name.slice(0,1).toUpperCase())}</span><span class="account-name">${esc(S.user.name)}<small>${isAdmin() ? 'Registrar' : esc(S.user.studentNo)}</small></span>
-      ${themeToggle()}<button type="button" class="notification-toggle${student ? '' : ' registrar-notification-toggle'}" popovertarget="student-notifications" aria-label="Notifications, ${n} unread">${ICON.bell}${n ? `<span class="count" aria-hidden="true">${n}</span>` : ''}</button>
+      ${themeToggle()}<button type="button" class="notification-toggle${student ? '' : ' registrar-notification-toggle'}" popovertarget="student-notifications" aria-label="Updates, ${n} unread">${ICON.bell}<span class="notification-label">Updates</span>${n ? `<span class="count" aria-hidden="true">${n}</span>` : ''}</button>
       <button type="button" class="signout desktop-signout" data-act="logout">Sign out</button>
       <button type="button" id="account-menu-toggle" class="mobile-avatar" popovertarget="account-menu" aria-label="Open account menu" aria-haspopup="menu" aria-expanded="false" aria-controls="account-menu">${esc(S.user.name.slice(0,1).toUpperCase())}</button>
     </div></header>
@@ -779,7 +883,7 @@ const views = {
     const head = '<header class="top"><h1>DocuTrack<small>Colegio de Montalban</small></h1></header>';
     const back = '<button type="button" class="secondary" data-act="auth" data-v="in">Back to sign in</button>';
     const em = (id) => `<label for="${id}">Email</label><input id="${id}" name="email" type="email" required autocomplete="email" autocapitalize="none" spellcheck="false">`;
-    if (authMode === 'up') return `${head}<main><p class="eyebrow">LET’S GET YOU STARTED</p><h1 class="auth-title">Create student account</h1><p class="form-intro">Use your student details to keep your requests together.</p>
+    if (authMode === 'up') return `${head}<main><h1 class="auth-title">Create student account</h1><p class="form-intro">Use your student details to keep your requests together.</p>
       <form data-form="register">
         <label for="rn">Full name</label><input id="rn" name="name" required autocomplete="name">
         <label for="rs">Student number</label><input id="rs" name="studentNo" required autocomplete="off">
@@ -788,7 +892,7 @@ const views = {
         ${pwField('rc', 'confirm', 'new-password', 'Confirm password')}
         <p class="err"></p><button class="primary">Create account</button></form>${back}</main>`;
     if (authMode === 'forgot') return resetPreviewView();
-    return `${head}<main><h1 class="auth-title">Sign in</h1><p class="form-intro">Request documents and follow each one until it is ready.</p>
+    return `${head}<main><h1 class="auth-title">Sign in</h1><p class="form-intro">Sign in to request school documents, track progress, and plan your pickup.</p>
       <form data-form="login">
         <label for="le">Email</label><input id="le" name="email" type="email" placeholder="name@email.com" inputmode="email" required autocomplete="username" autocapitalize="none" spellcheck="false" aria-describedby="le-error">
         <p id="le-error" class="field-error">Enter a valid email address.</p>
@@ -807,7 +911,7 @@ const views = {
       : perm === 'denied' ? `<p class="note">Notifications are blocked. Allow them for this site in your browser settings, then come back.</p>`
       : perm === 'granted' && dev.pushOn ? `<p class="meta">On for this device.</p><div class="btns"><button type="button" data-act="pushoff">Turn off</button></div>`
       : `<p class="meta">Get a notice when a request changes or a pickup is booked.</p><div class="btns"><button type="button" data-act="pushon">Turn on notifications</button></div>`;
-    return shell('Account', `<div class="account-grid"><section class="card account-profile"><span class="document-symbol">${ICON.person}</span><h2>Your profile</h2><dl><dt>Name</dt><dd>${esc(u.name)}</dd><dt>Email</dt><dd>${esc(u.email)}</dd>${u.role === 'student' ? `<dt>Student number</dt><dd>${esc(u.studentNo)}</dd>` : ''}</dl></section><section class="card account-notifications"><span class="document-symbol">${ICON.bell}</span><h2>Stay in the loop</h2><p class="note">Choose how this device keeps you updated.</p>${push}</section><details class="ret account-security"><summary>Change password</summary><form data-form="chpw">${pwField('cp', 'current', 'current-password', 'Current password')}${pwField('cn', 'password', 'new-password', 'New password')}${pwField('cc', 'confirm', 'new-password', 'Confirm new password')}<p class="err"></p><button class="primary">Change password</button></form></details></div>`, '#/account');
+    return shell('Account', `<div class="account-grid"><section class="card account-profile"><span class="document-symbol">${ICON.person}</span><h2>Your profile</h2><dl><dt>Name</dt><dd>${esc(u.name)}</dd><dt>Email</dt><dd>${esc(u.email)}</dd>${u.role === 'student' ? `<dt>Student number</dt><dd>${esc(u.studentNo)}</dd>` : ''}</dl></section><section class="card account-notifications"><span class="document-symbol">${ICON.bell}</span><h2>Request notifications</h2><p class="note">Choose how this device keeps you updated.</p>${push}</section><details class="ret account-security"><summary>Change password</summary><form data-form="chpw">${pwField('cp', 'current', 'current-password', 'Current password')}${pwField('cn', 'password', 'new-password', 'New password')}${pwField('cc', 'confirm', 'new-password', 'Confirm new password')}<p class="err"></p><button class="primary">Change password</button></form></details></div>`, '#/account');
   },
 
   pickups() {
@@ -830,7 +934,7 @@ const views = {
     const P = S.pickup, dn = ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'];
     const days = [1, 2, 3, 4, 5, 6, 0].map(i => `<label><input type="checkbox" data-p="day" data-v="${i}" ${P.days.includes(i) ? 'checked' : ''}>${dn[i]}</label>`).join('');
     const dl = k => P[k].length ? `<div class="list">${[...P[k]].sort().map(d => `<div class="item"><span class="name grow">${esc(shortDay(d))}</span><button type="button" class="btn" data-act="deldate" data-k="${k}" data-v="${d}">Remove</button></div>`).join('')}</div>` : '';
-    return shell('Pickup schedule', `<p class="info">Students get the next open day that is not full. Changes save automatically.</p><div class="schedule-grid">
+    return shell('Pickup schedule', `<p class="info">Students get the next available pickup day. Changes save automatically and may move existing bookings.</p><div class="schedule-grid">
       <div class="panel"><label>Open days each week</label><div class="chk">${days}</div>
         <div class="two"><div><label>Opens</label><input type="time" data-p="start" value="${P.start}"></div>
           <div><label>Closes</label><input type="time" data-p="end" value="${P.end}"></div></div>
@@ -860,21 +964,22 @@ const views = {
     const list = mine().filter(isOpen);
     const ready = list.filter(r => r.status === 'Ready for pickup').length;
     const action = list.filter(r => r.status === 'Action needed').length;
-    const rows = list.map(r => `<a class="request-card dashboard-request-row" href="#/r/${r.id}"><div class="row"><span class="name">${esc(r.type)}</span>${badge(r.status)}</div><p class="meta">Requested ${fmt(r.history[0].at)}</p><ol class="request-progress" aria-label="Request milestones">${['Submitted', 'Under review', 'Processing', 'Ready for pickup'].map((status, i) => `<li class="${STEPS.indexOf(r.status) >= STEPS.indexOf(status) ? 'done' : ''}" ${r.status === status ? 'aria-current="step"' : ''}><span>${i + 1}</span>${status === 'Ready for pickup' ? 'Ready' : status}</li>`).join('')}</ol><span class="text-link">View request</span></a>`).join('');
+    const rows = list.map(r => `<a class="request-card dashboard-request-row" href="#/r/${r.id}"><div class="row"><span class="name">${esc(r.type)}</span>${badge(r.status)}</div><p class="request-reference">${esc(r.id)} · Submitted ${fmt(r.history[0].at)}</p><p class="request-guidance">${esc(requestGuidance(r, isAdmin()))}</p><ol class="request-progress" aria-label="Request milestones">${['Submitted', 'Under review', 'Processing', 'Ready for pickup'].map((status, i) => `<li class="${STEPS.indexOf(r.status) >= STEPS.indexOf(status) ? 'done' : ''}" ${r.status === status ? 'aria-current="step"' : ''}><span>${i + 1}</span>${status === 'Ready for pickup' ? 'Ready' : status}</li>`).join('')}</ol><span class="text-link">Track request</span></a>`).join('');
     return shell('My requests', `<div class="student-dashboard">
-      <section class="dashboard-greeting workspace-intro"><div><p class="desk-label">Your student desk</p><h2>Hello, ${esc(S.user.name.trim().split(/\s+/)[0])}.</h2><p>A clear path from request to collection.</p></div><a class="btn dashboard-primary" href="#/new">${ICON.add}New request</a></section>
+      <section class="dashboard-greeting workspace-intro"><div><p class="desk-label"><span class="desktop-school">Colegio de Montalban · </span>Student services</p><h2>Hello, ${esc(S.user.name.trim().split(/\s+/)[0])}.</h2><p>Request your documents here. We’ll keep the next step clear.</p></div><a class="btn dashboard-primary" href="#/new">${ICON.add}New request</a></section>
       ${(() => { const t = list.find(r => r.status === 'Action needed') || list.find(r => r.status === 'Ready for pickup'); return t ? `<a class="next-step${t.status === 'Action needed' ? ' is-action' : ''}" href="#/r/${t.id}"><strong>${t.status === 'Action needed' ? 'Action needed' : 'Ready for pickup'}</strong><span>${esc(t.type)}</span><span class="next-step-go">Open</span></a>` : ''; })()}
-      <section class="register-metrics" aria-label="Your request overview">${statCard('In progress',list.length,'info')}${statCard('Needs your attention',action,'warning')}${statCard('Ready for pickup',ready,'success')}</section>
-      <section class="dashboard-panel active-panel" aria-label="Active requests"><div class="section-heading"><h2>Active requests</h2><a class="text-link" href="#/history">History</a></div>${rows || '<div class="empty"><p>Nothing in progress.</p></div>'}</section>
+      <nav class="task-shortcuts" aria-label="Student tasks"><a href="#/docs"><span class="document-symbol">${ICON.doc}</span><span><strong>Browse documents</strong><small>See fees and processing times</small></span></a><a href="#/pickups"><span class="document-symbol">${ICON.event}</span><span><strong>Plan your pickup</strong><small>See ready documents and collection dates</small></span></a></nav>
+      <section class="register-metrics" aria-label="Your request overview">${statCard('Active requests',list.length,'info')}${statCard('Needs your attention',action,'warning')}${statCard('Ready for pickup',ready,'success')}</section>
+      <section class="dashboard-panel active-panel" aria-label="Active requests"><div class="section-heading"><h2>Active requests</h2><a class="text-link" href="#/history">History</a></div>${rows || '<div class="empty"><h3>No active requests yet</h3><p>Start a request when you need a document. Its progress and next steps will appear here.</p></div>'}</section>
       </div>`, '#/');
   },
 
   studentDocs() {
-    return shell('Documents', `<div class="catalog-page"><section class="catalog-intro"><p class="desk-label">Your document collection</p><h2>Find what you need. Make it yours.</h2><p>Choose a service to see the requirements and start your request.</p></section><div class="catalog-search"><label for="csearch">Search documents</label><input id="csearch" type="search" placeholder="Find a document by name" value="${esc(cQuery)}"><p class="note">Fees in PHP · Times in working days</p></div><div id="catalog-list">${studentCatalog()}</div></div>`, '#/docs');
+    return shell('Documents', `<div class="catalog-page"><section class="catalog-intro"><p class="desk-label">Your document collection</p><h2>Which document do you need?</h2><p>Compare fees and working days. Choose Request document to see the full requirements and complete your request.</p></section><div class="catalog-search"><label for="csearch">Search documents</label><input id="csearch" type="search" placeholder="Find a document by name" value="${esc(cQuery)}"><p class="note">Fees in PHP · Times in working days</p></div><div id="catalog-list">${studentCatalog()}</div></div>`, '#/docs');
   },
   studentPickups() {
     const list=mine().filter(r=>r.status==='Ready for pickup');
-    return shell('Pickups', list.length?`<div class="collection-grid">${list.map(card).join('')}</div>`:'<p class="empty">No documents are ready for pickup yet.</p>', '#/pickups');
+    return shell('Pickups', list.length?`<p class="page-hint">Check each document below for its pickup date or scheduling update. Bring a valid ID when collecting your document.</p><div class="collection-grid">${list.map(card).join('')}</div>`:'<div class="empty"><h2>No documents ready for pickup</h2><p>When a request is ready, your collection date will appear here. Track your active requests for the latest progress.</p><a class="btn" href="#/">Track my requests</a></div>', '#/pickups');
   },
 
   history() {
@@ -889,14 +994,14 @@ const views = {
       const l = open.filter(d => d.group === i);
       return l.length ? `<optgroup label="${g}">${l.map(d => `<option value="${d.id}" ${d.id === draft.docId ? 'selected' : ''}>${esc(d.name)}</option>`).join('')}</optgroup>` : '';
     }).join('');
-    return shell('New request', `${draft.from ? `<p class="info">Copied from ${esc(draft.from)}. Replace anything out of date, such as an expired ID.</p>` : ''}<form data-form="new" class="request-form"><section class="request-fields" aria-label="Request details"><h2>Request details</h2>
+    return shell('New request', `${draft.from ? `<p class="info">Copied from ${esc(draft.from)}. Replace anything out of date, such as an expired ID.</p>` : ''}<ol class="request-overview" aria-label="How to request a document"><li><span>1</span><div><strong>Choose a document</strong><small>Check the fee and working days</small></div></li><li><span>2</span><div><strong>Add your details</strong><small>Tell us why you need it</small></div></li><li><span>3</span><div><strong>Attach and send</strong><small>Check files before submitting</small></div></li></ol><form data-form="new" class="request-form"><section class="request-fields" aria-label="Request details"><h2>About your request</h2><p class="note">Complete the details below, then attach the required files.</p>
       <label for="type">Document</label>
       <select id="type" data-ch="doc"><option value="">Select a document</option>${opts}</select>
       <label for="purpose">Purpose</label>
       <input id="purpose" name="purpose" required placeholder="e.g. Scholarship or job application" value="${esc(draft.purpose)}">
       <label for="copies">Copies (up to 10)</label>
       <input id="copies" name="copies" type="number" min="1" max="10" required value="${esc(draft.copies)}"></section><section id="reqs" aria-label="Supporting files">${reqsHtml()}</section><div class="request-submit"><p id="msg" class="err" role="alert"></p>
-      <button class="primary">Submit request</button><p class="note">Your request will appear in My requests after submission.</p></div></form>`, '#/new');
+      <button class="primary">Submit request</button><p class="note">After submitting, track the review and any required actions in My requests.</p></div></form>`, '#/new');
   },
 
   detail(id) {
@@ -905,19 +1010,9 @@ const views = {
     if (isAdmin() && r.status === 'Submitted') { setStatus(r, 'Under review', 'Your request is now under review.'); store.save(); }
     const steps = STEPS.map(s => {
       const h = r.history.find(x => x.status === s);
-      return `<li class="${h ? 'done' : ''}">${s}${h ? `<small>${fmt(h.at)}</small>` : ''}</li>`;
+      return `<li class="${h ? 'done' : ''}" ${r.status === s ? 'aria-current="step"' : ''}>${s}${h ? `<small>${fmt(h.at)}</small>` : ''}</li>`;
     }).join('');
-    const nextStep = {
-      Submitted: 'In the queue. The registrar will review your files next.',
-      'Under review': 'The registrar is checking your files.',
-      'Action needed': 'Check the notes on your files and upload a replacement.',
-      Approved: 'Approved. It will move into processing next.',
-      Processing: 'Your documents are being prepared.',
-      'Ready for pickup': 'Ready. Check your pickup date below and bring a valid ID.',
-      Released: 'Collected. You can request this document again anytime.',
-      Denied: 'Not approved. Read the reason below before requesting again.',
-      Cancelled: 'Cancelled. You can start another request anytime.'
-    }[r.status] || '';
+    const nextStep = requestGuidance(r, isAdmin());
     const head = `<div class="card request-summary"><dl>
       <dt>Document</dt><dd>${esc(r.type)}</dd>
       ${isAdmin() ? `<dt>Student</dt><dd>${esc(r.studentName)} (${esc(r.studentNo)})</dd>` : ''}
@@ -930,22 +1025,22 @@ const views = {
     const cancel = !isAdmin() && ['Submitted', 'Under review', 'Action needed'].includes(r.status)
       ? `<button type="button" class="secondary danger" data-act="cancel" data-id="${r.id}">Cancel request</button>`
       : !isAdmin() && isOpen(r) ? '<p class="note">To cancel after approval, please contact the registrar.</p>' : '';
-    return shell(r.id, `<div class="status-guidance"><span class="status-dot" aria-hidden="true"></span><p>${esc(nextStep)}</p></div><div class="detail-grid"><section aria-label="Request information">${head}${pick}${isAdmin() ? adminFiles(r) : r.status==='Action needed' ? `<details class="ret" data-file-panel><summary>Update required files</summary>${studentCorrections(r)}</details>` : ''}${!isAdmin() && !isOpen(r) ? `<button type="button" class="primary" data-act="again" data-id="${r.id}">Request again</button>` : ''}${cancel}</section><aside aria-label="Request progress"><h2>Progress</h2><ol class="steps">${steps}</ol></aside></div>`, '#/');
+    return shell('Request details', `<p class="request-reference detail-reference">Request ${esc(r.id)}</p><div class="status-guidance${r.status === 'Action needed' ? ' needs-action' : ''}"><span class="document-symbol">${r.status === 'Ready for pickup' ? ICON.event : ICON.doc}</span><div><h2>${esc(r.status)}</h2><p>${esc(nextStep)}</p></div></div><div class="detail-grid"><section aria-label="Request information">${head}${pick}${receiptPanel(r)}${isAdmin() ? adminFiles(r) : r.status==='Action needed' ? `<details class="ret" data-file-panel><summary>Update required files</summary>${studentCorrections(r)}</details>` : ''}${!isAdmin() && !isOpen(r) ? `<button type="button" class="${r.status === 'Released' ? 'secondary' : 'primary'}" data-act="again" data-id="${r.id}">Request again</button>` : ''}${cancel}</section><aside aria-label="Request progress"><h2>Request progress</h2><p class="note">Follow your document from submission to collection.</p><ol class="steps">${steps}</ol></aside></div>`, '#/');
   },
 
   alerts() {
     const list = myNotifs().map(n => {
       const tag = n.rid ? 'a' : 'div';
-      return `<${tag} class="card notif ${n.read ? '' : 'unread'}" ${n.rid ? `href="#/r/${n.rid}"` : ''}>${esc(n.text)}<div class="meta">${fmt(n.at)}</div></${tag}>`;
+      return `<${tag} class="card notif ${n.read ? '' : 'unread'}" ${n.rid ? `href="#/r/${n.rid}"` : ''}><p class="notification-status">${n.read ? 'Earlier update' : 'New update'}</p><p>${esc(n.text)}</p><div class="meta">${fmt(n.at)}</div></${tag}>`;
     }).join('');
-    const html = shell('Alerts', list ? `<div class="alerts-grid">${list}</div>` : `<div class="empty"><h3>No alerts</h3><p>Request and pickup updates appear here.</p></div>`, '#/alerts');
+    const html = shell('Updates', list ? `<div class="alerts-grid">${list}</div>` : `<div class="empty"><h3>You’re up to date</h3><p>Request decisions, required actions, and pickup updates will appear here.</p><a class="btn" href="#/">Back to requests</a></div>`, '#/alerts');
     myNotifs().forEach(n => { n.read = true; });
     store.save();
     return html;
   },
 
   docs() {
-    return shell('Documents', `<div class="catalog-page"><div class="catalog-overview"><section class="catalog-intro"><p class="desk-label">The service collection</p><h2>A place for every document.</h2><p>Set the requirements. Keep every request clear.</p><p class="catalog-tally"><strong data-offered-count>${S.catalog.filter(d => d.enabled).length}</strong> offered <span>of ${S.catalog.length} services</span></p></section><a class="catalog-shortcut" href="#/fees"><span class="document-symbol">${ICON.clock}</span><h2>Fees &amp; turnaround</h2><p>Keep prices and processing times up to date.</p><span class="text-link">Manage fees</span></a></div><div class="catalog-search"><label for="dsearch">Search documents</label><input id="dsearch" type="search" placeholder="Find a document by name" value="${esc(dQuery)}"></div><div id="dlist">${docsList()}</div></div>`, '#/docs');
+    return shell('Documents', `<div class="catalog-page"><div class="catalog-overview"><section class="catalog-intro"><p class="desk-label">The service collection</p><h2>Document services</h2><p>Manage the documents students can request and the files they need to provide.</p><p class="catalog-tally"><strong data-offered-count>${S.catalog.filter(d => d.enabled).length}</strong> offered <span>of ${S.catalog.length} services</span></p></section><a class="catalog-shortcut" href="#/fees"><span class="document-symbol">${ICON.clock}</span><h2>Fees &amp; turnaround</h2><p>Keep prices and processing times up to date.</p><span class="text-link">Manage fees</span></a></div><div class="catalog-search"><label for="dsearch">Search documents</label><input id="dsearch" type="search" placeholder="Find a document by name" value="${esc(dQuery)}"></div><div id="dlist">${docsList()}</div></div>`, '#/docs');
   },
 
   fees() {
@@ -1065,12 +1160,8 @@ function render() {
   const openSchedulePanels=new Set(!moved?[...app.querySelectorAll('details[data-schedule-panel][open]')].map(panel=>panel.dataset.schedulePanel):[]);
   const finishFocus=()=>{if(moved&&lastHash!==null)app.querySelector('main')?.focus({preventScroll:true});else restoreFocus();lastHash=location.hash};
   app.dataset.screen = !S.user ? 'auth' : location.hash === '#/new' ? 'new' : 'app';
-  if (!ready) {
-    app.innerHTML = S.user?.role === 'student' && ['', '#/'].includes(location.hash)
-      ? shell('My requests', `<div class="student-dashboard dashboard-loading" role="status" aria-live="polite" aria-busy="true"><span class="sr-only">Loading your requests</span><div class="stats-grid">${[1, 2, 3].map(() => '<div class="stat" aria-hidden="true"><span class="skeleton skeleton-number"></span><span class="skeleton"></span></div>').join('')}</div><div class="dashboard-panel active-panel" aria-hidden="true"><span class="skeleton"></span><span class="skeleton"></span><span class="skeleton"></span></div><div class="dashboard-panel catalog-panel" aria-hidden="true"><span class="skeleton"></span><span class="skeleton"></span><span class="skeleton"></span></div></div>`, '#/')
-      : '<main><p class="empty">Loading...</p></main>';
-    return;
-  }
+  if (!ready) { showBootLoading(); return; }
+  delete app.dataset.loading;
   if (!S.user) { app.innerHTML = authLayout(views.login());  enhanceUI(app); finishFocus(); return; }
   const h = location.hash || '#/', admin = isAdmin();
   let m, html;
@@ -1284,16 +1375,21 @@ function editField(t) {
   } else if (f === 'maxMB') o.maxMB = Math.min(10, Math.max(1, Number(t.value) || 5));
   else if (f === 'price' || f === 'days') o[f] = t.value === '' ? null : Math.max(0, Number(t.value));
   else o[f] = t.value;
-  store.save();
-  toast('Saved');
+  return store.save().then(()=>toast('Saved'));
 }
 
-function saveStatusUI(field,action){
+async function saveStatusUI(field,action){
   const host=field.closest('.switch')?.parentElement || field.parentElement;
   let status=host.querySelector(':scope > .ui-saving-status');
   if(!status){status=document.createElement('span');status.className='ui-saving-status';status.setAttribute('role','status');host.append(status)}
-  status.textContent='Saving...';
-  try{action();if(field.dataset.f==='enabled')app.querySelector('[data-offered-count]')?.replaceChildren(String(S.catalog.filter(d=>d.enabled).length));status.textContent='Saved'}catch(error){status.textContent='Could not save';toast(error.message,'error',()=>field.focus())}
+  status.innerHTML=spinner('small',null)+'<span>Saving…</span>';
+  const disabled=field.disabled; field.disabled=true;
+  try {
+    await action();
+    if(field.dataset.f==='enabled')app.querySelector('[data-offered-count]')?.replaceChildren(String(S.catalog.filter(d=>d.enabled).length));
+    status.textContent='Saved'; delete status.dataset.saveFailed;
+  } catch { status.textContent='Not saved. Use Retry in the error message.'; status.dataset.saveFailed='true'; }
+  finally { field.disabled=disabled; }
 }
 document.addEventListener('input', e => {
   if (e.target.id === 'csearch') { cQuery = e.target.value; document.getElementById('catalog-list').innerHTML = studentCatalog(); return; }
@@ -1376,6 +1472,21 @@ document.addEventListener('click', async e => {
   const a = b.dataset.act, d = b.dataset;
   if(pendingSubmission && ['choose','again','drm'].includes(a))return toast('Your request is still uploading. Please wait.','info');
   const reason = k => (app.querySelector(`[data-reason="${k}"]`)?.value || '').trim();
+  if (a === 'retry-load') { await boot(); return; }
+  if (a === 'confirm-received') {
+    const request = S.requests.find(request => request.id === d.id);
+    if (!canConfirmReceipt(request, S.user)) return;
+    const finish = buttonLoading(b, 'Confirming receipt...');
+    if (!finish) return;
+    try {
+      confirmReceipt(request, S.user);
+      finish(true); render(); toast('Receipt confirmed on this browser.', 'success');
+    } catch {
+      finish(false);
+      toast('Could not save your acknowledgment. Allow browser storage, then try again.', 'error', () => app.querySelector('[data-act="confirm-received"]')?.click());
+    }
+    return;
+  }
   if (a === 'logout') { authMode = 'in'; sessionStorage.removeItem('docutrack:user'); location.hash = '#/'; boot();toast('Signed out.','success'); }
   else if (a === 'catalog-toggle') {
     const group = b.closest('details'); group.open = !group.open; b.setAttribute('aria-expanded', String(group.open));
@@ -1470,9 +1581,10 @@ document.addEventListener('toggle', e => {
 
 window.addEventListener('hashchange', () => { if (!S.user) authMode = 'in'; render(); });
 initUI();
-app.innerHTML = '<main><p class="empty" role="status">Preparing DocuTrack…</p></main>';
+showBootLoading();
 seedDemoAccounts().then(boot).catch(error => {
-  app.innerHTML = `<main><p class="err" role="alert">${esc(error.message)}</p><p>Demo accounts could not be prepared. Check browser storage and reload. Existing data has not been reset.</p></main>`;
+  showBootError(error);
 });
 setInterval(() => { if (remind()) { store.save(); render(); pushNew(); } }, 3600000);
 if ('serviceWorker' in navigator) navigator.serviceWorker.register('sw.js', { updateViaCache: 'none' }).then(registration => registration.update()).catch(() => {});
+
