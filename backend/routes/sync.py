@@ -89,39 +89,61 @@ def save_state(state: AppStatePayload, claims: Dict[str, Any] = Depends(verify_b
             supabase.table("notifs").upsert(own_notifs).execute()
 
         own_requests = [r for r in state.requests if str(r.get("uid", "")) == user_id]
+        conflicts = []
         if own_requests:
-            existing_rows = supabase.table("requests").select("id, status, history, files").eq("uid", user_id).execute().data
+            existing_rows = supabase.table("requests").select("*").eq("uid", user_id).execute().data
             existing_by_id = {row["id"]: row for row in existing_rows}
-            sanitized_rows = []
             for r in own_requests:
-                db_row = to_db_request(r)
-                existing = existing_by_id.get(db_row["id"])
+                existing = existing_by_id.get(r.get("id"))
                 if existing is None:
+                    # New request: server decides status, history and registrar-owned fields.
+                    db_row = to_db_request(r)
                     db_row["status"] = "Submitted"
-                else:
-                    current = existing["status"]
-                    requested = r.get("status")
-                    # File states and reasons belong to the registrar: merge only genuine replacements.
-                    merged_files = merge_student_files(existing.get("files"), r.get("files"), current)
-                    db_row["files"] = merged_files
-                    bad_files = any(
-                        isinstance(f, dict) and f.get("state") in STUDENT_BAD_FILE_STATES
-                        for f in merged_files.values()
-                    )
-                    new_status = current
-                    if requested != current:
-                        if requested == "Cancelled" and current in STUDENT_CANCELLABLE:
-                            new_status = "Cancelled"
-                        elif requested == "Under review" and current == "Action needed" and not bad_files:
-                            new_status = "Under review"
-                    db_row["status"] = new_status
-                    # Never trust client-supplied history for existing rows; record only server-accepted changes.
-                    history = list(existing.get("history") or [])
-                    if new_status != current:
-                        history.append({"status": new_status, "at": int(time.time() * 1000)})
-                    db_row["history"] = history
-                sanitized_rows.append(db_row)
-            supabase.table("requests").upsert(sanitized_rows).execute()
+                    db_row["history"] = [{"status": "Submitted", "at": int(time.time() * 1000)}]
+                    db_row["deny_reason"] = None
+                    db_row["pickup"] = None
+                    db_row["files"] = {
+                        qid: {**f, "state": "Pending", "reason": ""} if isinstance(f, dict) else f
+                        for qid, f in (db_row.get("files") or {}).items()
+                    }
+                    try:
+                        # insert (not upsert) so an id owned by another student can never be overwritten
+                        supabase.table("requests").insert(db_row).execute()
+                    except Exception as exc:
+                        logger.warning(f"Student sub={user_id} could not create request id={r.get('id')}: {exc}")
+                        conflicts.append(r.get("id"))
+                    continue
+
+                current = existing["status"]
+                requested = r.get("status")
+                # File states and reasons belong to the registrar: merge only genuine replacements.
+                merged_files = merge_student_files(existing.get("files"), r.get("files"), current)
+                bad_files = any(
+                    isinstance(f, dict) and f.get("state") in STUDENT_BAD_FILE_STATES
+                    for f in merged_files.values()
+                )
+                new_status = current
+                if requested != current:
+                    if requested == "Cancelled" and current in STUDENT_CANCELLABLE:
+                        new_status = "Cancelled"
+                    elif requested == "Under review" and current == "Action needed" and not bad_files:
+                        new_status = "Under review"
+                # Never trust client-supplied history; record only server-accepted changes.
+                history = list(existing.get("history") or [])
+                if new_status != current:
+                    history.append({"status": new_status, "at": int(time.time() * 1000)})
+
+                # Only status, history and files may change. Purpose, copies, price, requirements,
+                # denial reason, pickup and identity fields keep their stored values.
+                changes = {"status": new_status, "history": history, "files": merged_files}
+                if all(existing.get(k) == v for k, v in changes.items()):
+                    continue
+                # Compare-and-swap on status: if the registrar changed it since we read, do not overwrite.
+                res = supabase.table("requests").update(changes).eq("id", existing["id"]).eq("uid", user_id).eq("status", current).execute()
+                if not res.data:
+                    conflicts.append(existing["id"])
+        if conflicts:
+            raise HTTPException(status_code=409, detail="Some requests changed on the server. Reload and try again.")
 
     return {"ok": True}
 
