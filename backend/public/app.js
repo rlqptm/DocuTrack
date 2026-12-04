@@ -454,8 +454,9 @@ const store = {
         body: JSON.stringify({ catalog, requests, notifs, pickup })
       });
       if (!res.ok) throw new Error(await apiError(res, 'Failed to save changes to server.'));
+      if(savedButtonPending)savedButtonConfirmed=true;
       success = true; return true;
-    } catch (e) { toast(e.message, 'error', () => store.save().catch(()=>{})); throw e; }
+    } catch (e) { if(!savedButtonPending)toast(e.message, 'error', () => store.save().catch(()=>{})); throw e; }
     finally { finish(success); }
   },
   async createRequest(request) {
@@ -713,21 +714,23 @@ function remind() {
   let n = 0;
   mine().forEach(r => {
     if (r.status === 'Ready for pickup' && r.pickup && r.pickup.date === t && !r.pickup.reminded) {
-      r.pickup.reminded = true; n++;
-      notify(`Reminder: pick up your ${r.type} (${r.id}) tomorrow, ${fmtPickup(r.pickup, true)}. Bring a valid ID.`, 'student', r.id);
+      const text=`Reminder: pick up your ${r.type} (${r.id}) tomorrow, ${fmtPickup(r.pickup, true)}. Bring a valid ID.`;
+      if(S.notifs.some(item=>item.to==='student' && item.uid===S.user.uid && item.rid===r.id && item.text===text))return;
+      n++;
+      notify(text, 'student', r.id);
     }
   });
   if (n) store.save();
   return n;
 }
-function book(id, date) {
+async function book(id, date) {
   const r = S.requests.find(x => x.id === id);
   if (!r || r.studentNo !== S.user.studentNo || r.status !== 'Ready for pickup') return;
   if (!openDates(id, 30).includes(date)) { toast('That day is no longer available.'); return render(); }
   r.pickup = { date, auto: false, at: Date.now() };
   notify(`${r.studentName} chose pickup day ${fmtPickup(r.pickup)} for ${r.type} (${r.id}).`, 'admin', r.id);
   notify(`Pickup day for ${r.id}: ${fmtPickup(r.pickup, true)}. Bring a valid ID.`, 'student', r.id);
-  store.save(); location.hash = '#/r/' + r.id;
+  await store.save(); location.hash = '#/r/' + r.id;
 }
 function editPickup(t) {
   const P = S.pickup, k = t.dataset.p;
@@ -748,6 +751,42 @@ function notify(text, to, rid) {
   S.notifs.unshift({ id: crypto.randomUUID(), to, uid: who, text, rid, at: Date.now(), read: false });
 }
 const myNotifs = () => S.notifs.filter(n => n.to === S.user.role && (n.to === 'admin' || n.uid === S.user.uid));
+const pendingNotificationReads = new Set();
+function refreshNotificationCount() {
+  const count = myNotifs().filter(n => !n.read).length;
+  app.querySelectorAll('.notification-toggle').forEach(button => {
+    button.setAttribute('aria-label', `Updates, ${count} unread`);
+    button.querySelector('.count')?.remove();
+    if (count) { const badge=document.createElement('span'); badge.className='count'; badge.setAttribute('aria-hidden','true'); badge.textContent=count; button.append(badge); }
+  });
+  app.querySelectorAll('[data-notification-id]').forEach(row => {
+    if (!myNotifs().find(n => n.id === row.dataset.notificationId)?.read) return;
+    row.classList.remove('unread'); row.querySelector('.notification-unread')?.remove();
+    const status=row.querySelector('.notification-status'); if(status)status.textContent='Earlier update';
+  });
+}
+async function markNotificationsRead(ids) {
+  const owner=S.user?.uid;
+  const unread=new Set(myNotifs().filter(n=>!n.read).map(n=>n.id));
+  ids=[...new Set(ids)].filter(id=>unread.has(id)&&!pendingNotificationReads.has(id));
+  if (!ids.length) return;
+  ids.forEach(id=>pendingNotificationReads.add(id));
+  try {
+    for(let start=0;start<ids.length;start+=100){
+      const batch=ids.slice(start,start+100);
+      const response=await fetch(`${API_BASE}/api/notifications/read`,{
+        method:'PATCH',headers:authHeaders({'Content-Type':'application/json'}),body:JSON.stringify({ids:batch})
+      });
+      if(!response.ok)throw new Error(await apiError(response,'Could not mark updates as read. Try again.'));
+      const {read_ids}=await response.json();
+      if(S.user?.uid!==owner)return;
+      myNotifs().filter(n=>batch.includes(n.id)&&read_ids.includes(n.id)).forEach(n=>{n.read=true});
+      refreshNotificationCount();
+    }
+  } catch(error){ if(S.user?.uid===owner)toast(error.message,'error',()=>markNotificationsRead(ids)); }
+  finally{ids.forEach(id=>pendingNotificationReads.delete(id))}
+}
+
 function setStatus(r, status, msg) {
   if (!canTransition(r.status, status)) { toast('That status change is not available.'); return false; }
   r.status = status;
@@ -877,7 +916,7 @@ function shell(title, body, tab) {
   const descriptions = {'#/':'Your requests and next steps, in one place.','#/docs':'Browse documents and their requirements.','#/pickups':'See document collections and pickup dates.','#/alerts':'Updates about your requests and collections.','#/account':'Manage your profile, password and notification preferences.'};
   const description = current === '#/' && !student ? 'Review incoming requests and keep students informed.' : descriptions[current] || 'Review details and choose your next step.';
   const back = /^#\/(r\/|docs\/|fees$|schedule$|book\/)/.test(location.hash);
-  const notifications = `<aside id="student-notifications" class="student-notifications" popover aria-label="Notifications"><h2>Notifications</h2>${myNotifs().length ? myNotifs().slice(0, 6).map(item => `<${item.rid ? 'a' : 'p'} class="notification-row" ${item.rid ? `href="#/r/${esc(item.rid)}"` : ''}>${!item.read ? '<span class="notification-unread">Unread</span>' : ''}<span>${esc(item.text)}</span><time class="meta" datetime="${new Date(item.at).toISOString()}">${fmt(item.at)}</time></${item.rid ? 'a' : 'p'}>`).join('') : '<p class="notification-empty">No notifications yet.</p>'}<a class="text-link notification-all" href="#/alerts">View all updates</a></aside>`;
+  const notifications = `<aside id="student-notifications" class="student-notifications" popover aria-label="Notifications"><h2>Notifications</h2>${myNotifs().length ? myNotifs().slice(0, 6).map(item => `<${item.rid ? 'a' : 'p'} class="notification-row" data-notification-id="${esc(item.id)}" ${item.rid ? `href="#/r/${esc(item.rid)}"` : ''}>${!item.read ? '<span class="notification-unread">Unread</span>' : ''}<span>${esc(item.text)}</span><time class="meta" datetime="${new Date(item.at).toISOString()}">${fmt(item.at)}</time></${item.rid ? 'a' : 'p'}>`).join('') : '<p class="notification-empty">No notifications yet.</p>'}<a class="text-link notification-all" href="#/alerts">View all updates</a></aside>`;
   return `<header class="top workspace-header${student ? ' student-header' : ''}" data-workspace>
     ${back ? `<button class="back" data-act="back" aria-label="Back">${ICON.back}</button>` : ''}
     <div class="student-mobile-brand">${brand()}</div>
@@ -1100,11 +1139,9 @@ const views = {
   alerts() {
     const list = myNotifs().map(n => {
       const tag = n.rid ? 'a' : 'div';
-      return `<${tag} class="card notif ${n.read ? '' : 'unread'}" ${n.rid ? `href="#/r/${n.rid}"` : ''}><p class="notification-status">${n.read ? 'Earlier update' : 'New update'}</p><p>${esc(n.text)}</p><div class="meta">${fmt(n.at)}</div></${tag}>`;
+      return `<${tag} data-notification-id="${esc(n.id)}" class="card notif ${n.read ? '' : 'unread'}" ${n.rid ? `href="#/r/${n.rid}"` : ''}><p class="notification-status">${n.read ? 'Earlier update' : 'New update'}</p><p>${esc(n.text)}</p><div class="meta">${fmt(n.at)}</div></${tag}>`;
     }).join('');
     const html = shell('Updates', list ? `<div class="alerts-grid">${list}</div>` : `<div class="empty"><h3>You’re up to date</h3><p>Request decisions, required actions, and pickup updates will appear here.</p><a class="btn" href="#/">Back to requests</a></div>`, '#/alerts');
-    myNotifs().forEach(n => { n.read = true; });
-    store.save();
     return html;
   },
 
@@ -1261,6 +1298,7 @@ function render() {
   }
   finishFocus();
   notice = '';
+  if(h === '#/alerts')markNotificationsRead(myNotifs().filter(n=>!n.read).map(n=>n.id));
 }
 
 /* A draft file is either a File picked on this device, or the details of a file already uploaded (reused). */
@@ -1403,6 +1441,7 @@ async function replaceFile(id, qid, files, button) {
   let r=S.requests.find(x=>x.id===id);const q=r?.reqs.find(x=>x.id===qid);
   if(!q)return toast('This requirement is no longer available. Reload the request.','error');
   const ownerUid=S.user?.uid,finish=button?buttonLoading(button,'Uploading files...'):null;
+  const before={files:structuredClone(r.files),status:r.status,history:structuredClone(r.history),notifs:structuredClone(S.notifs)};
   if(button&&!finish)return;
   let completed=false;replacementUploads.add(key);applyUploadLocks();
   try {
@@ -1412,13 +1451,13 @@ async function replaceFile(id, qid, files, button) {
     r.files[qid]={...meta,state:'Pending',reason:''};
     notify(`${r.studentName} uploaded a replacement for "${q.label}" on ${r.id}.`,'admin',r.id);
     if(r.status==='Action needed' && !Object.values(r.files).some(f=>BAD.includes(f.state)))setStatus(r,'Under review');
-    store.save();completed=true;
-  }catch(error){notice=`${q.label}: ${error.message}`}
+    await store.save();completed=true;
+  }catch(error){if(S.user?.uid===ownerUid){Object.assign(r,{files:before.files,status:before.status,history:before.history});S.notifs=before.notifs;notice=`${q.label}: ${error.message}`}}
   finally{replacementUploads.delete(key);finish?.(completed)}
   render();if(completed)toast('Replacement files uploaded.','success');
 }
 
-function review(id, qid, state, reason) {
+async function review(id, qid, state, reason) {
   const r = S.requests.find(x => x.id === id), q = r.reqs.find(x => x.id === qid);
   if (!isOpen(r)) return toast('This request is closed.');
   if (state !== 'Verified' && !reason) return toast('Add a reason first.','warning');
@@ -1428,7 +1467,7 @@ function review(id, qid, state, reason) {
     if (r.status !== 'Action needed') setStatus(r, 'Action needed');
     notify(`${q.label} on ${r.id}: ${state.toLowerCase()}. ${reason}`, 'student', r.id);
   }
-  store.save();
+  await store.save();
   render();toast(state === 'Verified'?'File verified.':'File review saved.','success');
 }
 
@@ -1537,10 +1576,25 @@ document.addEventListener('submit', async e => {
   }
 });
 
-document.addEventListener('click', async e => {
+const savedButtonActions = new Set(['bpick','adddate','deldate','cancel','rv','addreq','resetreq','delreq','approve','deny','adv']);
+let savedButtonPending = false, savedButtonConfirmed = false;
+async function runSavedButton(button, action) {
+  if(savedButtonPending)return;
+  const finish=buttonLoading(button,'Saving...'); if(!finish)return;
+  const owner=S.user?.uid;
+  const before=structuredClone({catalog:S.catalog,requests:S.requests,notifs:S.notifs,pickup:S.pickup});
+  savedButtonPending=true;savedButtonConfirmed=false;let success=false;
+  try { await action(); success=true; }
+  catch(error){
+    if(S.user?.uid===owner){Object.assign(S,before);notice=error.message;render();toast(error.message,'error');}
+  } finally {savedButtonPending=false;finish(success && savedButtonConfirmed)}
+}
+
+async function handleAppAction(e, saving = false) {
   const b = e.target.closest('[data-act]');
   if (!b) return;
   const a = b.dataset.act, d = b.dataset;
+  if(!saving && savedButtonActions.has(a))return runSavedButton(b,()=>handleAppAction(e,true));
   if(pendingSubmission && ['choose','again','drm'].includes(a))return toast('Your request is still uploading. Please wait.','info');
   const reason = k => (app.querySelector(`[data-reason="${k}"]`)?.value || '').trim();
   if (a === 'retry-load') { await boot(); return; }
@@ -1575,20 +1629,20 @@ document.addEventListener('click', async e => {
   else if (a === 'auth') { if (d.v === 'forgot') resetPreview = { step: 'email', email: '', code: '' }; authMode = d.v; if (d.v === 'in') location.hash = '#/'; render(); }
   else if (a === 'pushon') await enablePush(b);
   else if (a === 'pushoff') { dev.pushOn = false; saveDev(); render();toast('Notifications turned off.','success'); }
-  else if (a === 'bpick') book(d.id, d.d);
+  else if (a === 'bpick') await book(d.id, d.d);
   else if (a === 'adddate') {
     const v = byId('d-' + d.k).value, other = d.k === 'closed' ? 'extra' : 'closed';
     if (!v) return toast('Pick a date first.');
     if (v < ymd(new Date())) return toast('Choose a date that is not in the past.');
     if (!S.pickup[d.k].includes(v)) S.pickup[d.k].push(v);
     S.pickup[other] = S.pickup[other].filter(x => x !== v);
-    const moved = reflow(); store.save(); render();
+    const moved = reflow(); await store.save(); render();
     toast(moved ? `${moved} pickup${moved === 1 ? '' : 's'} moved to another day.` : 'Pickup schedule saved.','success');
   }
   else if (a === 'deldate') {
     if(!await confirmDialog({title:'Remove this date?',message:'This removes the date from the pickup schedule and may reassign affected pickups.',confirmLabel:'Remove date'}))return;
     S.pickup[d.k] = S.pickup[d.k].filter(x => x !== d.v);
-    const moved = reflow(); store.save(); render();
+    const moved = reflow(); await store.save(); render();
     toast(moved ? `${moved} pickup${moved === 1 ? '' : 's'} moved to another day.` : 'Pickup schedule saved.','success');
   }
   else if (a === 'cancel') {
@@ -1597,7 +1651,7 @@ document.addEventListener('click', async e => {
     if (!await confirmDialog({title:'Cancel this request?',message:`Cancel ${r.type} (${r.id}). It will move to History, and you can request it again later.`,confirmLabel:'Cancel request'})) return;
     setStatus(r, 'Cancelled', `Your request ${r.id} was cancelled.`);
     notify(`${r.studentName} cancelled ${r.type} (${r.id}).`, 'admin', r.id);
-    store.save(); render();toast('Request cancelled.','success');
+    await store.save(); render();toast('Request cancelled.','success');
   }
   else if (a === 'back') { history.length > 1 ? history.back() : (location.hash = '#/'); }
   else if (a === 'grp') { aGroup = d.v; render(); }
@@ -1615,25 +1669,25 @@ document.addEventListener('click', async e => {
     delete draft.err[d.q];renderReqs();
     app.querySelector(`[data-requirement="${CSS.escape(d.q)}"] button`)?.focus();
   }
-  else if (a === 'rv') {if(d.s !== 'Verified' && !await confirmDialog({title:d.s === 'Rejected'?'Reject this file?':'Return this file?',message:'The student will see your reason and may need to provide a replacement.',confirmLabel:d.s === 'Rejected'?'Reject file':'Return file'}))return;review(d.id,d.q,d.s,reason(d.q));}
-  else if (a === 'addreq') { const q = newReq(); docOf(d.d).reqs.push(q); openQ.add(q.id); store.save(); render();toast('Requirement added.','success'); }
+  else if (a === 'rv') {if(d.s !== 'Verified' && !await confirmDialog({title:d.s === 'Rejected'?'Reject this file?':'Return this file?',message:'The student will see your reason and may need to provide a replacement.',confirmLabel:d.s === 'Rejected'?'Reject file':'Return file'}))return;await review(d.id,d.q,d.s,reason(d.q));}
+  else if (a === 'addreq') { const q = newReq(); docOf(d.d).reqs.push(q); openQ.add(q.id); await store.save(); render();toast('Requirement added.','success'); }
   else if (a === 'resetreq') {
     if (!await confirmDialog({title:'Restore default requirements?',message:'This replaces this document’s current requirement settings with the default list.',confirmLabel:'Restore defaults'})) return;
     docOf(d.d).reqs = mkReqs(SEED[Number(d.d.slice(1))][2]);
-    openQ.clear(); store.save(); render();toast('Default requirements restored.','success');
+    openQ.clear(); await store.save(); render();toast('Default requirements restored.','success');
   }
-  else if (a === 'delreq') { if(!await confirmDialog({title:'Remove this requirement?',message:'This removes the requirement from this document’s future request form.',confirmLabel:'Remove requirement'}))return; const x = docOf(d.d); x.reqs = x.reqs.filter(q => q.id !== d.q); store.save(); render();toast('Requirement removed.','success'); }
+  else if (a === 'delreq') { if(!await confirmDialog({title:'Remove this requirement?',message:'This removes the requirement from this document’s future request form.',confirmLabel:'Remove requirement'}))return; const x = docOf(d.d); x.reqs = x.reqs.filter(q => q.id !== d.q); await store.save(); render();toast('Requirement removed.','success'); }
   else if (a === 'approve') {
     const r = S.requests.find(x => x.id === d.id);
     const ok = canApprove(r);
     if (!ok) notice = 'Verify every required file before approving.';
-    else { setStatus(r, 'Approved', 'Your request was approved.'); store.save(); }
+    else { setStatus(r, 'Approved', 'Your request was approved.'); await store.save(); }
     render();if(ok)toast('Request approved.','success');
   } else if (a === 'deny') {
     const r = S.requests.find(x => x.id === d.id), why = reason('deny');
     if (!why) return toast('Add a reason for the denial.','warning');
     if(!await confirmDialog({title:'Reject this request?',message:`Reject ${r.type} (${r.id}) with the reason you entered. The student will see this decision.`,confirmLabel:'Reject request'}))return;
-    r.denyReason = why; setStatus(r, 'Denied', `Your request ${r.id} was denied. ${why}`); store.save();
+    r.denyReason = why; setStatus(r, 'Denied', `Your request ${r.id} was denied. ${why}`); await store.save();
     render();toast('Request rejected.','success');
   } else if (a === 'adv') {
     const r = S.requests.find(x => x.id === d.id);
@@ -1641,11 +1695,13 @@ document.addEventListener('click', async e => {
     setStatus(r, d.s, d.s === 'Ready for pickup'
       ? (r.pickup ? `${r.type} (${r.id}) is ready. Pick up on ${fmtPickup(r.pickup, true)}. You can choose another day in the app.` : `${r.type} (${r.id}) is ready for pickup. A pickup day will be set soon.`)
       : `${r.type} (${r.id}): ${d.s}.`);
-    store.save(); render();toast(`Request marked ${d.s}.`,'success');
+    await store.save(); render();toast(`Request marked ${d.s}.`,'success');
   }
-});
+}
+document.addEventListener('click', handleAppAction);
 
 document.addEventListener('toggle', e => {
+  if(e.target.id==='student-notifications' && e.newState==='open')markNotificationsRead([...e.target.querySelectorAll('[data-notification-id]')].map(row=>row.dataset.notificationId));
   if (e.target.matches?.('details.catalog-group')) e.target.querySelector('.catalog-toggle')?.setAttribute('aria-expanded', String(e.target.open));
   if (e.target.matches?.('details.req')) e.target.open ? openQ.add(e.target.dataset.q) : openQ.delete(e.target.dataset.q);
 }, true);

@@ -19,7 +19,7 @@ from starlette.datastructures import Headers
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "backend"))
 import request_rules as rules
-from schemas import AppStatePayload, RequestCreatePayload, RequestPatchPayload
+from schemas import AppStatePayload, NotificationReadPayload, RequestCreatePayload, RequestPatchPayload
 
 
 def load_route(name, filename):
@@ -51,6 +51,10 @@ class Query:
         self.filters.append((key, value))
         return self
 
+    def in_(self, key, values):
+        self.filters.append((key, set(values)))
+        return self
+
     def is_(self, key, _):
         self.filters.append((key, None))
         return self
@@ -63,7 +67,8 @@ class Query:
         self.action, self.value = "insert", copy.deepcopy(value)
         return self
 
-    def upsert(self, value):
+    def upsert(self, value, ignore_duplicates=False):
+        self.ignore_duplicates = ignore_duplicates
         self.action, self.value = "upsert", copy.deepcopy(value)
         return self
 
@@ -72,7 +77,7 @@ class Query:
         if self.action == "update" and self.db.before_update:
             callback, self.db.before_update = self.db.before_update, None
             callback(rows)
-        matched = [r for r in rows if all(r.get(k) == v for k, v in self.filters)]
+        matched = [r for r in rows if all(r.get(k) in v if isinstance(v, set) else r.get(k) == v for k, v in self.filters)]
         if self.action == "update":
             for row in matched:
                 row.update(self.value)
@@ -83,6 +88,8 @@ class Query:
                 if old and self.action == "insert":
                     raise ValueError("duplicate id")
                 if old:
+                    if self.action == "upsert" and self.ignore_duplicates:
+                        continue
                     old.update(value)
                 else:
                     rows.append(value)
@@ -149,6 +156,36 @@ class RequestFixTests(unittest.TestCase):
 
     def incoming(self, **updates):
         return {**requests.to_api_request(self.row), **updates}
+
+    def test_notification_read_only_updates_own_recipient(self):
+        ids = [f"00000000-0000-0000-0000-{i:012d}" for i in range(1, 4)]
+        self.db.rows["notifs"] = [
+            {"id": ids[0], "uid": "student1", "to": "student", "read": False},
+            {"id": ids[1], "uid": "student2", "to": "student", "read": False},
+            {"id": ids[2], "uid": None, "to": "admin", "read": False},
+        ]
+        result = sync.mark_notifications_read(NotificationReadPayload(ids=ids), self.claims)
+        self.assertEqual(result["read_ids"], [ids[0]])
+        self.assertEqual([n["read"] for n in self.db.rows["notifs"]], [True, False, False])
+        result = sync.mark_notifications_read(NotificationReadPayload(ids=ids), {"sub": "registrar", "role": "admin"})
+        self.assertEqual(result["read_ids"], [ids[2]])
+        self.assertFalse(self.db.rows["notifs"][1]["read"])
+
+    def test_stale_state_cannot_reset_read_notification_or_replace_text(self):
+        old = {"id": "00000000-0000-0000-0000-000000000001", "uid": "student1",
+               "to": "student", "text": "Original", "read": True}
+        self.db.rows["notifs"] = [copy.deepcopy(old)]
+        state = AppStatePayload(catalog=[], requests=[], pickup={}, notifs=[{**old, "read": False, "text": "Stale"}])
+        sync.save_state(state, self.claims)
+        self.assertEqual(self.db.rows["notifs"], [old])
+
+    def test_notification_reads_do_not_resave_requests(self):
+        id = "00000000-0000-0000-0000-000000000001"
+        self.db.rows["notifs"] = [{"id": id, "uid": "student1", "to": "student", "read": False}]
+        self.db.rows["requests"] = [copy.deepcopy(self.row)]
+        sync.mark_notifications_read(NotificationReadPayload(ids=[id]), self.claims)
+        self.assertEqual(self.db.rows["requests"], [self.row])
+        self.assertTrue(self.db.rows["notifs"][0]["read"])
 
     def test_empty_replacement_rejected(self):
         with self.assertRaises(HTTPException) as caught:
