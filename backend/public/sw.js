@@ -1,4 +1,4 @@
-const CACHE = 'docutrack-local-v53';
+const CACHE = 'docutrack-local-v54';
 const SHELL = ['./', './index.html', './app.css?v=53', './app.js?v=53', './manifest.webmanifest', './icons/icon-192.png', './icons/icon-512.png', './icons/cdm-seal.png', './icons/docutrack-logo.png'];
 
 self.addEventListener('install', e => {
