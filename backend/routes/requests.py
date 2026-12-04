@@ -52,7 +52,8 @@ def create_request(payload: RequestCreatePayload, claims: Dict[str, Any] = Depen
         raise HTTPException(status_code=403, detail="You can only submit requests for your own account.")
 
     req_id = payload.id or f"DT-{time.strftime('%Y')}-{secrets.token_hex(3).upper()}"
-    history = payload.history or [{"status": payload.status, "at": int(time.time() * 1000)}]
+    initial_status = "Submitted" if claims.get("role") != "admin" else (payload.status or "Submitted")
+    history = [{"status": initial_status, "at": int(time.time() * 1000)}]
     db_row = {
         "id": req_id,
         "uid": payload.uid,
@@ -66,9 +67,10 @@ def create_request(payload: RequestCreatePayload, claims: Dict[str, Any] = Depen
         "days": payload.days,
         "reqs": payload.reqs,
         "files": payload.files,
-        "status": payload.status,
+        "status": initial_status,
         "history": history,
     }
+
     logger.info(f"[EXTERNAL:SUPABASE] POST request id={req_id} by sub={claims['sub']}")
     try:
         res = supabase.table("requests").insert(db_row).execute()
