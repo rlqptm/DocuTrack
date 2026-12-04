@@ -12,6 +12,39 @@ STUDENT_CANCELLABLE = {"Submitted", "Under review", "Action needed"}
 STUDENT_BAD_FILE_STATES = {"Rejected", "Needs resubmission"}
 
 
+def _file_paths(entry: Any) -> tuple:
+    """Storage paths that identify an uploaded file entry (single file or multi-attachment)."""
+    if not isinstance(entry, dict):
+        return ()
+    attachments = entry.get("attachments")
+    if isinstance(attachments, list) and attachments:
+        return tuple(a.get("path") for a in attachments if isinstance(a, dict))
+    return (entry.get("path"),)
+
+
+def merge_student_files(existing: Any, incoming: Any, current_status: str) -> Dict[str, Any]:
+    """Start from the stored files and accept only real replacements of rejected files.
+
+    The student's own state/reason values are ignored, so they cannot mark files Verified or clear a
+    rejection; an unchanged upload keeps the registrar's stored state. A replaced file becomes Pending.
+    """
+    merged: Dict[str, Any] = dict(existing or {})
+    if current_status not in STUDENT_CANCELLABLE or not isinstance(incoming, dict):
+        return merged
+    for qid, entry in incoming.items():
+        stored = merged.get(qid)
+        if stored is None:
+            if isinstance(entry, dict):
+                merged[qid] = {**entry, "state": "Pending", "reason": ""}
+        elif (
+            isinstance(entry, dict)
+            and stored.get("state") in STUDENT_BAD_FILE_STATES
+            and _file_paths(entry) != _file_paths(stored)
+        ):
+            merged[qid] = {**entry, "state": "Pending", "reason": ""}
+    return merged
+
+
 @router.get("/api/state", response_model=AppStatePayload, tags=["State"], summary="Load application state (authenticated)")
 def get_state(claims: Dict[str, Any] = Depends(verify_bearer_token)):
     user_id = str(claims.get("sub", ""))
@@ -57,7 +90,7 @@ def save_state(state: AppStatePayload, claims: Dict[str, Any] = Depends(verify_b
 
         own_requests = [r for r in state.requests if str(r.get("uid", "")) == user_id]
         if own_requests:
-            existing_rows = supabase.table("requests").select("id, status, history").eq("uid", user_id).execute().data
+            existing_rows = supabase.table("requests").select("id, status, history, files").eq("uid", user_id).execute().data
             existing_by_id = {row["id"]: row for row in existing_rows}
             sanitized_rows = []
             for r in own_requests:
@@ -68,9 +101,12 @@ def save_state(state: AppStatePayload, claims: Dict[str, Any] = Depends(verify_b
                 else:
                     current = existing["status"]
                     requested = r.get("status")
+                    # File states and reasons belong to the registrar: merge only genuine replacements.
+                    merged_files = merge_student_files(existing.get("files"), r.get("files"), current)
+                    db_row["files"] = merged_files
                     bad_files = any(
                         isinstance(f, dict) and f.get("state") in STUDENT_BAD_FILE_STATES
-                        for f in (r.get("files") or {}).values()
+                        for f in merged_files.values()
                     )
                     new_status = current
                     if requested != current:
