@@ -17,11 +17,12 @@ const pdf = {name:'both-sides.pdf', mimeType:'application/pdf', buffer:Buffer.fr
       const context = await browser.newContext({viewport:{width,height:1000},serviceWorkers:'block'});
       const page = await context.newPage();
       const errors=[], submissions=[], uploads=[];
-      let reply, uploadError=false;
+      let reply, uploadError=false, stateError=false;
       page.on('pageerror', error=>errors.push(error.message));
       await context.addInitScript(user=>sessionStorage.setItem('docutrack:user', JSON.stringify(user)),user);
       const oldFile={fileId:'old',name:'both-sides.pdf',size:100,path:'student1/OLD/q-id/old',state:'Verified'};
       const old={id:'OLD',uid:user.uid,studentName:user.name,studentNo:user.studentNo,docId:document.id,type:document.name,purpose:'Previous request',copies:1,price:50,days:2,reqs:[requirement],files:{'q-id':oldFile},status:'Released',history:[{status:'Submitted',at:1},{status:'Released',at:2}]};
+      const savedRequests=[old];
       await page.route('**/api/**', async route=>{
         const request=route.request(), url=new URL(request.url());
         const send=(status,body)=>route.fulfill({status,contentType:'application/json',headers:{'Access-Control-Allow-Origin':'*','Access-Control-Allow-Headers':'*','Access-Control-Allow-Methods':'*'},body:JSON.stringify(body)});
@@ -29,7 +30,8 @@ const pdf = {name:'both-sides.pdf', mimeType:'application/pdf', buffer:Buffer.fr
         assert.equal(request.headers().authorization,'Bearer test-token');
         if(url.pathname==='/api/state') {
           assert.equal(request.method(),'GET','Submissions must not resave the full application state');
-          return send(200,{catalog:[document],requests:[old],notifs:[],pickup:{days:[1,2,3,4,5],start:'08:00',end:'16:00',limit:40,closed:[],extra:[]}});
+          if(stateError)return send(500,{detail:'Internal server error',request_id:'load-failure'});
+          return send(200,{catalog:[document],requests:savedRequests,notifs:[],pickup:{days:[1,2,3,4,5],start:'08:00',end:'16:00',limit:40,closed:[],extra:[]}});
         }
         if(url.pathname==='/api/files/url')return send(200,{url:'https://files.test/sample.pdf'});
         if(url.pathname==='/api/files') {
@@ -54,7 +56,7 @@ const pdf = {name:'both-sides.pdf', mimeType:'application/pdf', buffer:Buffer.fr
       });
       const until=async predicate=>{for(let n=0;n<100;n++){if(predicate())return;await new Promise(resolve=>setTimeout(resolve,25))}throw new Error('Timed out waiting for API request')};
       const submit=()=>page.getByRole('button',{name:'Submit request',exact:true}).click();
-      const accept=async()=>{await until(()=>reply);const request=submissions.at(-1);await reply(201,{...request,status:'Submitted',history:[{status:'Submitted',at:Date.now()}]});await page.waitForURL('**/#/r/'+request.id)};
+      const accept=async()=>{await until(()=>reply);const request=submissions.at(-1);const saved={...request,status:'Submitted',history:[{status:'Submitted',at:Date.now()}]};savedRequests.push(saved);await reply(201,saved);await page.waitForURL('**/#/r/'+request.id)};
       await page.goto('http://127.0.0.1:3038/#/new');
       await page.locator('#type').selectOption('d2');
       await page.locator('#purpose').fill('Scholarship');
@@ -70,8 +72,19 @@ const pdf = {name:'both-sides.pdf', mimeType:'application/pdf', buffer:Buffer.fr
       await page.waitForFunction(()=>document.querySelector('#msg')?.textContent.includes('currently unavailable'));
       assert.equal(await page.locator('#purpose').inputValue(),'Scholarship');
       assert.match(page.url(),/#\/new$/);
+      // Server errors and expired sessions must never clear the form or report success.
+      await submit();await until(()=>reply);
+      await reply(500,{detail:'Internal server error',request_id:'45c75e7e'});
+      await page.waitForFunction(()=>document.querySelector('#msg')?.textContent.includes('45c75e7e'));
+      assert.equal(await page.locator('#purpose').inputValue(),'Scholarship');
+      assert.match(page.url(),/#\/new$/);
+      await submit();await until(()=>reply);
+      await reply(401,{detail:'Invalid or expired Bearer token.'});
+      await page.waitForFunction(()=>document.querySelector('#msg')?.textContent.includes('Sign in again'));
+      assert.equal(await page.locator('#purpose').inputValue(),'Scholarship');
+      assert.match(page.url(),/#\/new$/);
       await submit();await accept();
-      assert.equal(submissions[0].id,submissions[1].id,'Retry the same request reference');
+      assert.ok(submissions.every(request=>request.id===submissions[0].id),'Retry the same request reference');
       assert.equal(uploads.length,2,'Retry must retain completed uploads');
       assert.ok(submissions[1].files['q-id'].attachments.every(file=>file.path.startsWith('student1/'+submissions[1].id+'/')));
 
@@ -81,7 +94,7 @@ const pdf = {name:'both-sides.pdf', mimeType:'application/pdf', buffer:Buffer.fr
       await page.locator('input[data-up="q-id"][multiple]').setInputFiles(pdf);
       uploadError=true;await submit();
       await page.waitForFunction(()=>document.querySelector('#msg')?.textContent.includes('Choose it again'));
-      assert.equal(submissions.length,2);assert.equal(await page.locator('#purpose').inputValue(),'Employment');
+      assert.equal(submissions.length,4);assert.equal(await page.locator('#purpose').inputValue(),'Employment');
       uploadError=false;await submit();await accept();
 
       // Request again must copy old files into the new request's storage directory.
@@ -92,9 +105,14 @@ const pdf = {name:'both-sides.pdf', mimeType:'application/pdf', buffer:Buffer.fr
       const repeated=submissions.at(-1);
       assert.ok(repeated.files['q-id'].path.startsWith('student1/'+repeated.id+'/q-id/'));
       assert.equal(uploads.length,4);
+      stateError=true;await page.reload();
+      await page.waitForFunction(()=>document.querySelector('.connection-error')?.textContent.includes('load-failure'));
+      assert.equal(await page.locator('.dashboard-greeting').count(),0,'Do not render an empty dashboard after a load failure');
+      stateError=false;await page.getByRole('button',{name:'Try again',exact:true}).click();
+      await page.waitForSelector('.request-summary');
       assert.deepEqual(errors,[],'No unhandled promise errors');
       assert.equal(await page.evaluate(()=>document.documentElement.scrollWidth>innerWidth),false,'No horizontal overflow');
-      console.log(`${width}px: validation, pending, failure/retry, PDF, upload errors, request again passed`);
+      console.log(`${width}px: validation, pending, HTTP 400/401/500 recovery, PDF, upload errors, request again passed`);
       await context.close();
     }
   } finally {await browser.close()}

@@ -71,8 +71,8 @@ async function loginAccount(email, password) {
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ email, password })
   });
+  if (!res.ok) throw new Error(await apiError(res, 'Wrong email or password.', false));
   const data = await res.json();
-  if (!res.ok) throw new Error(data.detail || 'Wrong email or password.');
   return data;
 }
 
@@ -82,8 +82,8 @@ async function createAccount(fields) {
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify(fields)
   });
+  if (!res.ok) throw new Error(await apiError(res, 'Could not create account.', false));
   const data = await res.json();
-  if (!res.ok) throw new Error(data.detail || 'Could not create account.');
   return { user: data, recoveryCode: 'CONNECTED-TO-EMAIL' };
 }
 
@@ -93,8 +93,8 @@ async function changePassword(id, current, password) {
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ id, current, password })
   });
+  if (!res.ok) throw new Error(await apiError(res, 'Could not change password.'));
   const data = await res.json();
-  if (!res.ok) throw new Error(data.detail || 'Could not change password.');
 }
 
 async function recoverAccount() {
@@ -402,11 +402,16 @@ const seedCatalog = () => SEED.map(([group, name, reqs], i) => ({
 
 const blank = () => ({user:null, catalog:[], requests:[], notifs:[], users:[], pickup:defaultPickup()});
 let S = blank(), ready = false;
-async function apiError(response, fallback) {
+async function apiError(response, fallback, sessionRequired = true) {
   const body = await response.json().catch(() => null);
-  if (typeof body?.detail === 'string') return body.detail;
-  if (Array.isArray(body?.detail)) return body.detail.map(error => error.msg).filter(Boolean).join(' ') || fallback;
-  return fallback;
+  let message = typeof body?.detail === 'string' ? body.detail
+    : Array.isArray(body?.detail) ? body.detail.map(error => error.msg).filter(Boolean).join(' ') : '';
+  if (response.status === 401 && sessionRequired) message = 'Your session is missing or has expired. Sign in again before retrying.';
+  else if (response.status >= 500 && (!message || message === 'Internal server error')) {
+    message = 'The server could not complete this action. Keep this page open and try again. If it continues, contact the registrar.';
+  }
+  const reference = body?.request_id || response.headers.get('X-Request-ID');
+  return (message || fallback) + (reference ? ` Reference: ${reference}.` : '');
 }
 function attachmentError(value, requirement) {
   const selected = filesOf(value);
@@ -429,7 +434,7 @@ async function loadLocal() {
     S.user = null;
     return;
   }
-  if (!res.ok) throw new Error('Could not load data from FastAPI server.');
+  if (!res.ok) throw new Error(await apiError(res, 'Could not load your requests. Try again.'));
   const saved = await res.json();
   Object.assign(S, saved);
   S.pickup = { ...defaultPickup(), ...saved.pickup };
