@@ -1,3 +1,4 @@
+import time
 from typing import Any, Dict
 from fastapi import APIRouter, Depends, File, Form, HTTPException, UploadFile
 from config import logger, supabase
@@ -5,6 +6,10 @@ from schemas import AppStatePayload, FileUploadResponse, to_api_request, to_db_r
 from security import verify_bearer_token
 
 router = APIRouter(tags=["State & Files"])
+
+# Status changes a student may trigger on their own request (everything else is admin-only).
+STUDENT_CANCELLABLE = {"Submitted", "Under review", "Action needed"}
+STUDENT_BAD_FILE_STATES = {"Rejected", "Needs resubmission"}
 
 
 @router.get("/api/state", response_model=AppStatePayload, tags=["State"], summary="Load application state (authenticated)")
@@ -45,19 +50,40 @@ def save_state(state: AppStatePayload, claims: Dict[str, Any] = Depends(verify_b
         if state.requests:
             supabase.table("requests").upsert([to_db_request(r) for r in state.requests]).execute()
     else:
-        # Students may only sync their own notifications and own requests (without changing status)
+        # Students may only sync their own notifications and own requests (status may only move to Cancelled, or Action needed -> Under review after corrections)
         own_notifs = [n for n in state.notifs if str(n.get("uid", "")) == user_id]
         if own_notifs:
             supabase.table("notifs").upsert(own_notifs).execute()
 
         own_requests = [r for r in state.requests if str(r.get("uid", "")) == user_id]
         if own_requests:
-            existing_rows = supabase.table("requests").select("id, status").eq("uid", user_id).execute().data
-            existing_status = {row["id"]: row["status"] for row in existing_rows}
+            existing_rows = supabase.table("requests").select("id, status, history").eq("uid", user_id).execute().data
+            existing_by_id = {row["id"]: row for row in existing_rows}
             sanitized_rows = []
             for r in own_requests:
                 db_row = to_db_request(r)
-                db_row["status"] = existing_status.get(db_row["id"], "Submitted")
+                existing = existing_by_id.get(db_row["id"])
+                if existing is None:
+                    db_row["status"] = "Submitted"
+                else:
+                    current = existing["status"]
+                    requested = r.get("status")
+                    bad_files = any(
+                        isinstance(f, dict) and f.get("state") in STUDENT_BAD_FILE_STATES
+                        for f in (r.get("files") or {}).values()
+                    )
+                    new_status = current
+                    if requested != current:
+                        if requested == "Cancelled" and current in STUDENT_CANCELLABLE:
+                            new_status = "Cancelled"
+                        elif requested == "Under review" and current == "Action needed" and not bad_files:
+                            new_status = "Under review"
+                    db_row["status"] = new_status
+                    # Never trust client-supplied history for existing rows; record only server-accepted changes.
+                    history = list(existing.get("history") or [])
+                    if new_status != current:
+                        history.append({"status": new_status, "at": int(time.time() * 1000)})
+                    db_row["history"] = history
                 sanitized_rows.append(db_row)
             supabase.table("requests").upsert(sanitized_rows).execute()
 
