@@ -83,32 +83,38 @@ def create_request(payload: RequestCreatePayload, claims: Dict[str, Any] = Depen
 
 @router.patch("/{request_id}", response_model=RequestRecord, summary="PATCH a request (role-restricted)")
 def update_request(request_id: str, payload: RequestPatchPayload, claims: Dict[str, Any] = Depends(verify_bearer_token)):
-    """Admins can update any field; students can only update purpose/files on their own request."""
+    """Admins can update any field; students can only update purpose, copies, or files on their own request."""
     existing = next(iter(supabase.table("requests").select("*").eq("id", request_id).execute().data), None)
     if not existing:
         raise HTTPException(status_code=404, detail=f"Request '{request_id}' not found.")
 
     is_admin = claims.get("role") == "admin"
     if not is_admin:
-        if existing["uid"] != claims["sub"]:
+        # Strict ownership check: block any access to another student's record
+        if str(existing.get("uid")) != str(claims.get("sub")):
+            logger.warning(f"403 Forbidden: Student sub={claims.get('sub')} tried to modify request id={request_id}")
             raise HTTPException(status_code=403, detail="You cannot modify another student's request.")
-        if payload.status is not None or payload.denyReason is not None:
-            raise HTTPException(status_code=403, detail="Only registrar admins can approve, deny, or change status.")
+        # Block students from modifying admin-only fields
+        if payload.status is not None or payload.denyReason is not None or payload.pickup is not None:
+            raise HTTPException(status_code=403, detail="Only registrar admins can update status, denial reason, or pickup.")
 
     updates: Dict[str, Any] = {}
     if payload.purpose is not None:
         updates["purpose"] = payload.purpose
     if payload.copies is not None:
         updates["copies"] = payload.copies
-    if payload.denyReason is not None:
-        updates["deny_reason"] = payload.denyReason
-    if payload.pickup is not None:
-        updates["pickup"] = payload.pickup
     if payload.files is not None:
         updates["files"] = payload.files
-    if payload.status is not None and payload.status != existing["status"]:
-        updates["status"] = payload.status
-        updates["history"] = list(existing.get("history") or []) + [{"status": payload.status, "at": int(time.time() * 1000)}]
+    if is_admin:
+        if payload.denyReason is not None:
+            updates["deny_reason"] = payload.denyReason
+        if payload.pickup is not None:
+            updates["pickup"] = payload.pickup
+        if payload.status is not None and payload.status != existing["status"]:
+            updates["status"] = payload.status
+            updates["history"] = list(existing.get("history") or []) + [
+                {"status": payload.status, "at": int(time.time() * 1000)}
+            ]
 
     if not updates:
         return to_api_request(existing)
