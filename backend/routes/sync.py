@@ -1,16 +1,11 @@
-import time
 from typing import Any, Dict
 from fastapi import APIRouter, Depends, File, Form, HTTPException, UploadFile
 from config import logger, supabase
 from schemas import AppStatePayload, FileUploadResponse, to_api_request, to_db_request
 from security import verify_bearer_token
+from request_rules import student_new_request, student_changes, save_student_changes
 
 router = APIRouter(tags=["State & Files"])
-
-# Status changes a student may trigger on their own request (everything else is admin-only).
-STUDENT_CANCELLABLE = {"Submitted", "Under review", "Action needed"}
-STUDENT_BAD_FILE_STATES = {"Rejected", "Needs resubmission"}
-
 
 @router.get("/api/state", response_model=AppStatePayload, tags=["State"], summary="Load application state (authenticated)")
 def get_state(claims: Dict[str, Any] = Depends(verify_bearer_token)):
@@ -51,41 +46,25 @@ def save_state(state: AppStatePayload, claims: Dict[str, Any] = Depends(verify_b
             supabase.table("requests").upsert([to_db_request(r) for r in state.requests]).execute()
     else:
         # Students may only sync their own notifications and own requests (status may only move to Cancelled, or Action needed -> Under review after corrections)
-        own_notifs = [n for n in state.notifs if str(n.get("uid", "")) == user_id]
+        own_notifs = [n for n in state.notifs if str(n.get("uid", "")) == user_id and n.get("to") == "student"]
         if own_notifs:
             supabase.table("notifs").upsert(own_notifs).execute()
 
         own_requests = [r for r in state.requests if str(r.get("uid", "")) == user_id]
         if own_requests:
-            existing_rows = supabase.table("requests").select("id, status, history").eq("uid", user_id).execute().data
+            existing_rows = supabase.table("requests").select("*").eq("uid", user_id).execute().data
             existing_by_id = {row["id"]: row for row in existing_rows}
-            sanitized_rows = []
-            for r in own_requests:
-                db_row = to_db_request(r)
-                existing = existing_by_id.get(db_row["id"])
+            for item in own_requests:
+                existing = existing_by_id.get(item.get("id"))
                 if existing is None:
-                    db_row["status"] = "Submitted"
+                    row = student_new_request(supabase, item, user_id)
+                    try:
+                        supabase.table("requests").insert(row).execute()
+                    except Exception:
+                        raise HTTPException(409, "The request could not be created. Reload before trying again.") from None
                 else:
-                    current = existing["status"]
-                    requested = r.get("status")
-                    bad_files = any(
-                        isinstance(f, dict) and f.get("state") in STUDENT_BAD_FILE_STATES
-                        for f in (r.get("files") or {}).values()
-                    )
-                    new_status = current
-                    if requested != current:
-                        if requested == "Cancelled" and current in STUDENT_CANCELLABLE:
-                            new_status = "Cancelled"
-                        elif requested == "Under review" and current == "Action needed" and not bad_files:
-                            new_status = "Under review"
-                    db_row["status"] = new_status
-                    # Never trust client-supplied history for existing rows; record only server-accepted changes.
-                    history = list(existing.get("history") or [])
-                    if new_status != current:
-                        history.append({"status": new_status, "at": int(time.time() * 1000)})
-                    db_row["history"] = history
-                sanitized_rows.append(db_row)
-            supabase.table("requests").upsert(sanitized_rows).execute()
+                    changes = student_changes(supabase, existing, item, user_id)
+                    save_student_changes(supabase, existing, changes, user_id)
 
     return {"ok": True}
 
@@ -107,13 +86,23 @@ async def upload_file(
         logger.warning(f"403 Forbidden: User sub={user_id} tried to upload to path={clean_path}")
         raise HTTPException(status_code=403, detail="You can only upload files to your own folder.")
 
+    parts = clean_path.split("/")
+    if len(parts) != 4 or any(p in {"", ".", ".."} for p in parts) or parts[-1] != fileId or "\\" in clean_path or "%" in clean_path:
+        raise HTTPException(400, "Invalid upload path or file reference.")
+    if file.content_type not in {"application/pdf", "image/jpeg", "image/png"}:
+        raise HTTPException(400, "Upload a PDF, JPG or PNG file.")
     content = await file.read()
+    if not content:
+        raise HTTPException(400, "The file is empty.")
+    signatures = {"application/pdf": b"%PDF-", "image/jpeg": b"\xff\xd8\xff", "image/png": b"\x89PNG\r\n\x1a\n"}
+    if not content.startswith(signatures[file.content_type]):
+        raise HTTPException(400, "The file contents do not match its PDF, JPG or PNG format.")
     logger.info(f"[EXTERNAL:SUPABASE-STORAGE] Uploading {file.filename} ({len(content)}B) to {clean_path} by sub={user_id}")
     try:
         supabase.storage.from_("docutrack-files").upload(
             path=clean_path,
             file=content,
-            file_options={"content-type": file.content_type or "application/octet-stream", "upsert": "true"},
+            file_options={"content-type": file.content_type or "application/octet-stream", "upsert": "false"},
         )
     except Exception as exc:
         logger.error(f"[EXTERNAL:SUPABASE-STORAGE] Upload failed for path={clean_path}: {exc}")
@@ -145,3 +134,4 @@ def get_signed_file_url(path: str, claims: Dict[str, Any] = Depends(verify_beare
     except Exception as exc:
         logger.error(f"[EXTERNAL:SUPABASE-STORAGE] Signed URL failed for path={clean_path}: {exc}")
         raise HTTPException(status_code=502, detail="Failed to generate file download URL.")
+
