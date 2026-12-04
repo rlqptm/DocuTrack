@@ -264,6 +264,46 @@ class RequestFixTests(unittest.TestCase):
         result = requests.create_request(RequestCreatePayload(**self.new_item()), self.claims)
         self.assertEqual((result["status"], result["files"]["q1"]["state"]), ("Submitted", "Pending"))
 
+    def test_post_does_not_resave_an_unrelated_stale_request(self):
+        old = copy.deepcopy(self.db.rows["requests"][0])
+        old["status"] = "Under review"
+        self.db.rows["requests"] = [old]
+        item = self.new_item()
+        item["id"] = "R2"
+        item["files"]["q1"]["path"] = "student1/R2/q1/new"
+        self.db.objects["student1/R2/q1/new"] = {"size": 1000, "mimetype": "application/pdf"}
+        result = requests.create_request(RequestCreatePayload(**item), self.claims)
+        self.assertEqual(result["id"], "R2")
+        self.assertEqual(self.db.rows["requests"][0], old)
+        self.assertEqual(len(self.db.rows["notifs"]), 2)
+
+    def test_retrying_same_submission_does_not_duplicate_request_or_notifications(self):
+        self.db.rows["requests"] = []
+        payload = RequestCreatePayload(**self.new_item())
+        first = requests.create_request(payload, self.claims)
+        again = requests.create_request(payload, self.claims)
+        self.assertEqual(first, again)
+        self.assertEqual(len(self.db.rows["requests"]), 1)
+        self.assertEqual(len(self.db.rows["notifs"]), 2)
+
+    def test_existing_reference_cannot_overwrite_or_reveal_another_student(self):
+        self.db.rows["requests"][0]["uid"] = "student2"
+        before = copy.deepcopy(self.db.rows["requests"])
+        with self.assertRaises(HTTPException) as caught:
+            requests.create_request(RequestCreatePayload(**self.new_item()), self.claims)
+        self.assertEqual(caught.exception.status_code, 409)
+        self.assertEqual(self.db.rows["requests"], before)
+
+    def test_retry_cannot_replace_an_existing_request_with_changed_details(self):
+        self.db.rows["requests"] = []
+        requests.create_request(RequestCreatePayload(**self.new_item()), self.claims)
+        item = self.new_item()
+        item["purpose"] = "Different request"
+        with self.assertRaises(HTTPException) as caught:
+            requests.create_request(RequestCreatePayload(**item), self.claims)
+        self.assertEqual(caught.exception.status_code, 409)
+        self.assertEqual(len(self.db.rows["requests"]), 1)
+
     def test_state_creation_uses_same_rules(self):
         self.db.rows["requests"] = []
         sync.save_state(self.state(self.new_item()), self.claims)
@@ -364,3 +404,4 @@ class RequestFixTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+

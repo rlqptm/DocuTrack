@@ -402,6 +402,21 @@ const seedCatalog = () => SEED.map(([group, name, reqs], i) => ({
 
 const blank = () => ({user:null, catalog:[], requests:[], notifs:[], users:[], pickup:defaultPickup()});
 let S = blank(), ready = false;
+async function apiError(response, fallback) {
+  const body = await response.json().catch(() => null);
+  if (typeof body?.detail === 'string') return body.detail;
+  if (Array.isArray(body?.detail)) return body.detail.map(error => error.msg).filter(Boolean).join(' ') || fallback;
+  return fallback;
+}
+function attachmentError(value, requirement) {
+  const selected = filesOf(value);
+  if (!selected.length) return requirement.required ? 'Upload the required files.' : '';
+  if (/front.*back/i.test(requirement.label) && selected.length < 2) {
+    const file = selected[0], pdf = file instanceof Blob ? file.type === 'application/pdf' : /\.pdf$/i.test(file.name || '');
+    if (!pdf) return 'Upload both the front and back ID images, or one PDF containing both sides.';
+  }
+  return '';
+}
 function authHeaders(extra = {}) {
   const saved = JSON.parse(sessionStorage.getItem('docutrack:user') || 'null');
   const token = saved?.access_token || saved?.token || S.user?.access_token || S.user?.token || '';
@@ -433,10 +448,33 @@ const store = {
         headers: authHeaders({ 'Content-Type': 'application/json' }),
         body: JSON.stringify({ catalog, requests, notifs, pickup })
       });
-      if (!res.ok) throw new Error('Failed to save changes to server.');
+      if (!res.ok) throw new Error(await apiError(res, 'Failed to save changes to server.'));
       success = true; return true;
     } catch (e) { toast(e.message, 'error', () => store.save().catch(()=>{})); throw e; }
     finally { finish(success); }
+  },
+  async createRequest(request) {
+    const finish = beginSaveFeedback();
+    let success = false;
+    try {
+      const res = await fetch(`${API_BASE}/api/requests`, {
+        method: 'POST', headers: authHeaders({ 'Content-Type': 'application/json' }),
+        body: JSON.stringify(request)
+      });
+      if (!res.ok) throw new Error(await apiError(res, 'The request could not be saved. Keep your form open and try again.'));
+      const saved = await res.json();
+      success = true;
+      return saved;
+    } finally { finish(success); }
+  },
+  async storedFile(file) {
+    const res = await fetch(`${API_BASE}/api/files/url?path=${encodeURIComponent(file.path)}`, { headers: authHeaders() });
+    if (!res.ok) throw new Error(await apiError(res, 'Could not reuse this file. Upload it again.'));
+    const { url } = await res.json();
+    const download = await fetch(url);
+    if (!download.ok) throw new Error('Could not reuse this file. Upload it again.');
+    const blob = await download.blob();
+    return new File([blob], file.name, { type: blob.type });
   },
   async putFile(file, rq, requestId) {
     const error = validate(file, rq);
@@ -447,15 +485,24 @@ const store = {
     form.append('fileId', fileId);
     form.append('file', file);
     const res = await fetch(`${API_BASE}/api/files`, { method: 'POST', headers: authHeaders(), body: form });
-    if (!res.ok) throw new Error('File upload failed.');
+    if (!res.ok) throw new Error(await apiError(res, 'File upload failed.'));
     return await res.json();
   },
   async putFiles(value, requirement, requestId, ownerUid = S.user?.uid) {
     checkUploadAccount(ownerUid);
     const selected = filesOf(value);
+    const countError = attachmentError(value, requirement);
+    if (countError) throw new Error(requirement.label + ': ' + countError);
     for (const file of selected) if (file instanceof Blob) { const error = validate(file, requirement); if (error) throw new Error(`${file.name}: ${error}`); }
     const attachments = [];
-    for (const file of selected) { checkUploadAccount(ownerUid); attachments.push(file instanceof Blob ? await store.putFile(file, requirement, requestId) : file); checkUploadAccount(ownerUid); }
+    for (const file of selected) {
+      checkUploadAccount(ownerUid);
+      const prefix = `${ownerUid}/${requestId}/${requirement.id}/`;
+      const upload = file instanceof Blob ? file : file.path?.startsWith(prefix) ? null : await store.storedFile(file);
+      checkUploadAccount(ownerUid);
+      attachments.push(upload ? await store.putFile(upload, requirement, requestId) : file);
+      checkUploadAccount(ownerUid);
+    }
     return attachments.length === 1 ? attachments.at(0) : { ...attachments.at(0), attachments };
   }
 };
@@ -1330,7 +1377,7 @@ async function openFile(path, button) {
   const preview = window.open('', '_blank');
   try {
     const res = await fetch(`${API_BASE}/api/files/url?path=${encodeURIComponent(path)}`, { headers: authHeaders() });
-    if (!res.ok) throw new Error('Could not retrieve file.');
+    if (!res.ok) throw new Error(await apiError(res, 'Could not retrieve file.'));
     const { url } = await res.json();
     if (preview) preview.location = url;
     else throw new Error('Allow popups to preview files.');
@@ -1423,7 +1470,7 @@ document.addEventListener('change', e => {
   if (t.dataset.p) return saveStatusUI(t,()=>editPickup(t));
   if(pendingSubmission && (t.dataset.ch==='doc' || t.dataset.up))return;
   if (t.dataset.ch === 'doc') {
-    draft.docId = t.value; draft.files = {}; draft.err = {}; draft.from = '';
+    draft.docId = t.value; draft.files = {}; draft.err = {}; draft.from = ''; delete draft.requestId;
     return renderReqs();
   }
   const selected=Array.from(t.files || []);
@@ -1445,33 +1492,35 @@ document.addEventListener('submit', async e => {
   if (e.target.dataset.submitting || pendingSubmission) return;
   const d = docOf(draft.docId), msg = document.getElementById('msg');
   if (!d || !d.enabled) { msg.textContent = 'Select a document first.'; return; }
-  const missing = d.reqs.filter(q => q.required && !filesOf(draft.files[q.id]).length).map(q => q.label);
-  if (missing.length) { msg.textContent = 'Still needed: ' + missing.join(', ') + '.'; return; }
+  draft.err = {};
+  for (const q of d.reqs) { const error = attachmentError(draft.files[q.id], q); if (error) draft.err[q.id] = error; }
+  if (Object.keys(draft.err).length) { renderReqs(); msg.textContent = 'Check the supporting files below before submitting.'; return; }
   const pendingFiles={...draft.files},owner={...S.user};
   const form = e.target, button = form.querySelector('button.primary'), finish=buttonLoading(button,'Submitting request...');
   if(!finish)return;let completed=false;
   form.dataset.submitting = 'true';
   const operation={draft,controls:new Map()};pendingSubmission=operation;applyUploadLocks();
   try {
-    const files = {}, id = `DT-${new Date().getFullYear()}-${shortId(6)}`;
+    const files = {}, id = (draft.requestId ||= `DT-${new Date().getFullYear()}-${shortId(6)}`);
     for (const q of d.reqs) {
       const x=pendingFiles[q.id];
-      if(filesOf(x).length)files[q.id]={...await store.putFiles(x,q,id,owner.uid),state:'Pending',reason:''};
+      if(filesOf(x).length) { files[q.id]={...await store.putFiles(x,q,id,owner.uid),state:'Pending',reason:''}; draft.files[q.id]=files[q.id]; }
     }
     checkUploadAccount(owner.uid);
     if(draft!==operation.draft)throw new Error('Your draft changed. Please review it and submit again.');
-    S.requests.unshift({
+    const request = {
       id, uid: owner.uid, studentName: owner.name, studentNo: owner.studentNo, docId: d.id, type: d.name,
       purpose: f.purpose.trim(), copies: Number(f.copies), price: d.price, days: d.days,
       reqs: d.reqs.map(({ id, label, required, types, maxMB }) => ({ id, label, required, types, maxMB })),
       files, status: 'Submitted', history: [{ status: 'Submitted', at: Date.now() }]
-    });
-    notify(`${owner.name} submitted ${d.name} (${id}).`, 'admin', id);
-    notify(`${d.name} request ${id} was submitted.`, 'student', id);
+    };
+    const saved = await store.createRequest(request);
+    checkUploadAccount(owner.uid);
+    S.requests = [saved, ...S.requests.filter(r => r.id !== saved.id)];
     draft = { docId: '', purpose: '', copies: 1, files: {}, err: {}, from: '' };
-    store.save();
-    completed=true;toast('Request submitted.','success');
-    location.hash = `#/r/${id}`;
+    completed=true;
+    location.hash = `#/r/${saved.id}`;
+    toast('Request saved.','success');
   } catch (err) { msg.textContent = err.message;toast(err.message,'error',()=>{form.querySelector('input,textarea')?.focus()}); }
   finally {
     delete form.dataset.submitting;
@@ -1604,4 +1653,5 @@ seedDemoAccounts().then(boot).catch(error => {
 });
 setInterval(() => { if (remind()) { store.save(); render(); pushNew(); } }, 3600000);
 if ('serviceWorker' in navigator) navigator.serviceWorker.register('sw.js', { updateViaCache: 'none' }).then(registration => registration.update()).catch(() => {});
+
 
