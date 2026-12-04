@@ -1,5 +1,6 @@
 import secrets
 import time
+from uuid import uuid4
 from typing import Any, Dict, List, Optional
 
 from fastapi import APIRouter, Depends, HTTPException, status
@@ -7,9 +8,22 @@ from fastapi import APIRouter, Depends, HTTPException, status
 from config import logger, supabase
 from schemas import RequestCreatePayload, RequestPatchPayload, RequestRecord, to_api_request
 from security import verify_bearer_token
-from request_rules import CANCELLABLE, student_new_request, student_changes, save_student_changes
+from request_rules import CANCELLABLE, file_paths, student_new_request, student_changes, save_student_changes
 
 router = APIRouter(prefix="/api/requests", tags=["Requests (CRUD)"])
+
+
+def _same_student_submission(existing, payload, user_id):
+    """A retry may return an existing own request, but must never change it."""
+    files = existing.get("files") or {}
+    return (
+        str(existing.get("uid")) == user_id
+        and existing.get("doc_id") == payload.docId
+        and existing.get("purpose") == payload.purpose.strip()
+        and existing.get("copies") == payload.copies
+        and set(files) == set(payload.files)
+        and all(file_paths(files[qid]) == file_paths(payload.files[qid]) for qid in files)
+    )
 
 
 def _require_admin(claims: Dict[str, Any]):
@@ -53,6 +67,12 @@ def create_request(payload: RequestCreatePayload, claims: Dict[str, Any] = Depen
         raise HTTPException(status_code=403, detail="You can only submit requests for your own account.")
 
     req_id = payload.id or f"DT-{time.strftime('%Y')}-{secrets.token_hex(3).upper()}"
+    is_student = claims.get("role") != "admin"
+    existing = next(iter(supabase.table("requests").select("*").eq("id", req_id).execute().data), None)
+    if existing:
+        if is_student and _same_student_submission(existing, payload, str(claims["sub"])):
+            return to_api_request(existing)
+        raise HTTPException(status_code=409, detail="This request reference already exists. Reload before submitting again.")
     initial_status = "Submitted" if claims.get("role") != "admin" else (payload.status or "Submitted")
     history = [{"status": initial_status, "at": int(time.time() * 1000)}]
     db_row = {
@@ -80,10 +100,26 @@ def create_request(payload: RequestCreatePayload, claims: Dict[str, Any] = Depen
         res = supabase.table("requests").insert(db_row).execute()
     except Exception as exc:
         logger.error(f"[EXTERNAL:SUPABASE] Insert failed id={req_id}: {exc}")
-        raise HTTPException(status_code=400, detail=f"Could not create request: {exc}")
+        # A timed-out request can have reached the database. Reusing the same ID is safe.
+        existing = next(iter(supabase.table("requests").select("*").eq("id", req_id).execute().data), None)
+        if is_student and existing and _same_student_submission(existing, payload, str(claims["sub"])):
+            return to_api_request(existing)
+        raise HTTPException(status_code=409 if existing else 503, detail="The request could not be saved. Keep your form open and try again.") from None
     created = next(iter(res.data), None)
     if not created:
         raise HTTPException(status_code=400, detail="Request was not saved.")
+    if is_student:
+        at = int(time.time() * 1000)
+        try:
+            supabase.table("notifs").insert([
+                {"id": str(uuid4()), "to": "admin", "uid": None, "rid": req_id,
+                 "text": f"{created['student_name']} submitted {created['type']} ({req_id}).", "at": at, "read": False},
+                {"id": str(uuid4()), "to": "student", "uid": created["uid"], "rid": req_id,
+                 "text": f"{created['type']} request {req_id} was submitted.", "at": at, "read": False},
+            ]).execute()
+        except Exception as exc:
+            # The request is already committed; do not tell the client to create a duplicate.
+            logger.error(f"Notification insert failed for saved request {req_id}: {exc}")
     return to_api_request(created)
 
 
@@ -151,4 +187,5 @@ def delete_request(request_id: str, claims: Dict[str, Any] = Depends(verify_bear
         raise HTTPException(status_code=404, detail=f"Request '{request_id}' not found.")
     supabase.table("requests").delete().eq("id", request_id).execute()
     return {"deleted": True, "id": request_id}
+
 

@@ -1,4 +1,5 @@
 from typing import Any, Dict, List, Optional
+from uuid import UUID
 from pydantic import BaseModel, Field
 
 
@@ -147,3 +148,8 @@ def to_db_request(item: Dict[str, Any]) -> Dict[str, Any]:
         "pickup": item.get("pickup"),
         "history": item["history"],
     }
+
+
+
+class NotificationReadPayload(BaseModel):
+    ids: List[UUID] = Field(..., min_length=1, max_length=100)

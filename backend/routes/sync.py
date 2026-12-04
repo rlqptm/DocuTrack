@@ -1,7 +1,7 @@
 from typing import Any, Dict
 from fastapi import APIRouter, Depends, File, Form, HTTPException, UploadFile
 from config import logger, supabase
-from schemas import AppStatePayload, FileUploadResponse, to_api_request, to_db_request
+from schemas import AppStatePayload, NotificationReadPayload, FileUploadResponse, to_api_request, to_db_request
 from security import verify_bearer_token
 from request_rules import student_new_request, student_changes, save_student_changes
 
@@ -28,6 +28,29 @@ def get_state(claims: Dict[str, Any] = Depends(verify_bearer_token)):
     return AppStatePayload(catalog=catalog, requests=requests, notifs=notifs, pickup=next(iter(pickup_res), default_pickup))
 
 
+def mark_read_ids(ids, claims):
+    query = supabase.table("notifs").update({"read": True}).in_("id", ids)
+    query = query.eq("to", "admin" if claims.get("role") == "admin" else "student")
+    if claims.get("role") != "admin":
+        query = query.eq("uid", str(claims["sub"]))
+    return query.execute().data
+
+
+@router.patch("/api/notifications/read", tags=["State"], summary="Mark own visible notifications as read")
+def mark_notifications_read(payload: NotificationReadPayload, claims: Dict[str, Any] = Depends(verify_bearer_token)):
+    rows = mark_read_ids([str(id) for id in payload.ids], claims)
+    return {"read_ids": [row["id"] for row in rows]}
+
+
+def save_notifications(notifications, claims):
+    # Old tabs may send read=False. Never overwrite an existing read receipt.
+    # Ignoring conflicts also prevents a student from replacing another recipient's notification.
+    supabase.table("notifs").upsert(notifications, ignore_duplicates=True).execute()
+    ids = [n["id"] for n in notifications if n.get("read") is True]
+    if ids:
+        mark_read_ids(ids, claims)
+
+
 @router.put("/api/state", tags=["State"], summary="Save application state (authenticated)")
 def save_state(state: AppStatePayload, claims: Dict[str, Any] = Depends(verify_bearer_token)):
     user_id = str(claims.get("sub", ""))
@@ -41,14 +64,14 @@ def save_state(state: AppStatePayload, claims: Dict[str, Any] = Depends(verify_b
             pickup_row = {k: v for k, v in state.pickup.items() if k != "id"}
             supabase.table("pickup_settings").upsert({"id": 1, **pickup_row}).execute()
         if state.notifs:
-            supabase.table("notifs").upsert(state.notifs).execute()
+            save_notifications(state.notifs, claims)
         if state.requests:
             supabase.table("requests").upsert([to_db_request(r) for r in state.requests]).execute()
     else:
         # Students may only sync their own notifications and own requests (status may only move to Cancelled, or Action needed -> Under review after corrections)
         own_notifs = [n for n in state.notifs if str(n.get("uid", "")) == user_id and n.get("to") == "student"]
         if own_notifs:
-            supabase.table("notifs").upsert(own_notifs).execute()
+            save_notifications(own_notifs, claims)
 
         own_requests = [r for r in state.requests if str(r.get("uid", "")) == user_id]
         if own_requests:
@@ -134,4 +157,5 @@ def get_signed_file_url(path: str, claims: Dict[str, Any] = Depends(verify_beare
     except Exception as exc:
         logger.error(f"[EXTERNAL:SUPABASE-STORAGE] Signed URL failed for path={clean_path}: {exc}")
         raise HTTPException(status_code=502, detail="Failed to generate file download URL.")
+
 

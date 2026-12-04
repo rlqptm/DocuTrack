@@ -1,5 +1,5 @@
-const CACHE = 'docutrack-local-v54';
-const SHELL = ['./', './index.html', './app.css?v=53', './app.js?v=53', './manifest.webmanifest', './icons/icon-192.png', './icons/icon-512.png', './icons/cdm-seal.png', './icons/docutrack-logo.png'];
+const CACHE = 'docutrack-local-v57';
+const SHELL = ['./', './index.html', './app.css?v=53', './app.js?v=57', './manifest.webmanifest', './icons/icon-192.png', './icons/icon-512.png', './icons/cdm-seal.png', './icons/docutrack-logo.png'];
 
 self.addEventListener('install', e => {
   e.waitUntil(caches.open(CACHE).then(c => c.addAll(SHELL)));
@@ -47,4 +47,5 @@ self.addEventListener('notificationclick', e => {
     return clients.openWindow(url);
   }));
 });
+
 
