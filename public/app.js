@@ -402,8 +402,18 @@ const seedCatalog = () => SEED.map(([group, name, reqs], i) => ({
 
 const blank = () => ({user:null, catalog:[], requests:[], notifs:[], users:[], pickup:defaultPickup()});
 let S = blank(), ready = false;
+function authHeaders(extra = {}) {
+  const saved = JSON.parse(sessionStorage.getItem('docutrack:user') || 'null');
+  const token = saved?.access_token || saved?.token || S.user?.access_token || S.user?.token || '';
+  return token ? { ...extra, Authorization: `Bearer ${token}` } : { ...extra };
+}
 async function loadLocal() {
-  const res = await fetch(`${API_BASE}/api/state`);
+  const res = await fetch(`${API_BASE}/api/state`, { headers: authHeaders() });
+  if (res.status === 401) {
+    sessionStorage.removeItem('docutrack:user');
+    S.user = null;
+    return;
+  }
   if (!res.ok) throw new Error('Could not load data from FastAPI server.');
   const saved = await res.json();
   Object.assign(S, saved);
@@ -420,7 +430,7 @@ const store = {
       const { catalog, requests, notifs, pickup } = S;
       const res = await fetch(`${API_BASE}/api/state`, {
         method: 'PUT',
-        headers: { 'Content-Type': 'application/json' },
+        headers: authHeaders({ 'Content-Type': 'application/json' }),
         body: JSON.stringify({ catalog, requests, notifs, pickup })
       });
       if (!res.ok) throw new Error('Failed to save changes to server.');
@@ -436,7 +446,7 @@ const store = {
     form.append('path', path);
     form.append('fileId', fileId);
     form.append('file', file);
-    const res = await fetch(`${API_BASE}/api/files`, { method: 'POST', body: form });
+    const res = await fetch(`${API_BASE}/api/files`, { method: 'POST', headers: authHeaders(), body: form });
     if (!res.ok) throw new Error('File upload failed.');
     return await res.json();
   },
@@ -493,10 +503,17 @@ function beginSaveFeedback() {
 async function boot() {
   ready = false; showBootLoading();
   try {
-    S = blank(); await loadLocal();
+    S = blank();
     const savedUser = sessionStorage.getItem('docutrack:user');
     S.user = savedUser ? JSON.parse(savedUser) : null;
-    if (!S.catalog.length) { S.catalog = seedCatalog(); await store.save(); }
+    if (!S.user) {
+      ready = true; render(); return;
+    }
+    await loadLocal();
+    if (!S.user) {
+      ready = true; render(); return;
+    }
+    if (!S.catalog.length && S.user.role === 'admin') { S.catalog = seedCatalog(); await store.save(); }
     ready = true; remind(); render(); pushNew();
   } catch (e) {
     ready = false;
@@ -1312,7 +1329,7 @@ async function openFile(path, button) {
   const finish = button ? buttonLoading(button, 'Opening...') : null;
   const preview = window.open('', '_blank');
   try {
-    const res = await fetch(`${API_BASE}/api/files/url?path=${encodeURIComponent(path)}`);
+    const res = await fetch(`${API_BASE}/api/files/url?path=${encodeURIComponent(path)}`, { headers: authHeaders() });
     if (!res.ok) throw new Error('Could not retrieve file.');
     const { url } = await res.json();
     if (preview) preview.location = url;
