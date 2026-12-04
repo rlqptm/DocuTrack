@@ -7,6 +7,7 @@ from fastapi import APIRouter, Depends, HTTPException, status
 from config import logger, supabase
 from schemas import RequestCreatePayload, RequestPatchPayload, RequestRecord, to_api_request
 from security import verify_bearer_token
+from request_rules import CANCELLABLE, student_new_request, student_changes, save_student_changes
 
 router = APIRouter(prefix="/api/requests", tags=["Requests (CRUD)"])
 
@@ -71,6 +72,9 @@ def create_request(payload: RequestCreatePayload, claims: Dict[str, Any] = Depen
         "history": history,
     }
 
+    if claims.get("role") != "admin":
+        db_row = student_new_request(supabase, {**payload.model_dump(), "id": req_id}, str(claims["sub"]))
+
     logger.info(f"[EXTERNAL:SUPABASE] POST request id={req_id} by sub={claims['sub']}")
     try:
         res = supabase.table("requests").insert(db_row).execute()
@@ -96,9 +100,21 @@ def update_request(request_id: str, payload: RequestPatchPayload, claims: Dict[s
         if str(existing.get("uid")) != str(claims.get("sub")):
             logger.warning(f"403 Forbidden: Student sub={claims.get('sub')} tried to modify request id={request_id}")
             raise HTTPException(status_code=403, detail="You cannot modify another student's request.")
-        # Block students from modifying admin-only fields
-        if payload.status is not None or payload.denyReason is not None or payload.pickup is not None:
-            raise HTTPException(status_code=403, detail="Only registrar admins can update status, denial reason, or pickup.")
+        if payload.denyReason is not None:
+            raise HTTPException(status_code=403, detail="Only registrar admins can change a denial reason.")
+        item = payload.model_dump(exclude_unset=True)
+        changes = student_changes(supabase, existing, item, str(claims["sub"]))
+        if payload.purpose is not None or payload.copies is not None:
+            if existing["status"] not in CANCELLABLE:
+                raise HTTPException(409, "This request can no longer be edited.")
+            if payload.purpose is not None:
+                if not payload.purpose.strip():
+                    raise HTTPException(400, "Enter a purpose for the request.")
+                changes["purpose"] = payload.purpose.strip()
+            if payload.copies is not None:
+                changes["copies"] = payload.copies
+        saved = save_student_changes(supabase, existing, changes, str(claims["sub"]))
+        return to_api_request(saved)
 
     updates: Dict[str, Any] = {}
     if payload.purpose is not None:
@@ -135,3 +151,4 @@ def delete_request(request_id: str, claims: Dict[str, Any] = Depends(verify_bear
         raise HTTPException(status_code=404, detail=f"Request '{request_id}' not found.")
     supabase.table("requests").delete().eq("id", request_id).execute()
     return {"deleted": True, "id": request_id}
+
