@@ -113,6 +113,19 @@ def student_new_request(db, item, user_id):
     return row
 
 
+def is_overdue_pickup(request, today=None):
+    """An uncollected document becomes overdue the day after pickup, in Philippine time."""
+    if request.get("status") != "Ready for pickup":
+        return False
+    value = (request.get("pickup") or {}).get("date")
+    try:
+        scheduled = date.fromisoformat(value)
+    except (TypeError, ValueError):
+        return False
+    today = today or datetime.now(ZoneInfo("Asia/Manila")).date()
+    return value == scheduled.isoformat() and scheduled < today
+
+
 def checked_pickup(db, existing, pickup):
     if existing["status"] != "Ready for pickup":
         raise HTTPException(409, "Only requests ready for pickup can be rescheduled.")
@@ -157,7 +170,7 @@ def student_changes(db, existing, incoming, user_id):
         history.append({"status": status, "at": int(time.time() * 1000)})
     changes = {"status": status, "history": history, "files": files}
     if "pickup" in incoming and incoming["pickup"] != existing.get("pickup"):
-        changes["pickup"] = checked_pickup(db, existing, incoming["pickup"])
+        raise HTTPException(403, "Pickup dates are managed by the registrar. Visit the Registrar's Office during office hours for an unclaimed document.")
     return changes
 
 
@@ -166,16 +179,13 @@ def save_student_changes(db, existing, changes, user_id):
         return existing
     snapshot = {k: existing.get(k) for k in ("status", "files", "history", "pickup")}
     if "pickup" in changes:
-        # This SQL function serializes capacity checks across all server instances.
-        result = db.rpc("docutrack_book_pickup", {
-            "p_id": existing["id"], "p_uid": user_id, "p_expected": snapshot, "p_changes": changes
-        }).execute()
-    else:
-        query = db.table("requests").update(changes).eq("id", existing["id"]).eq("uid", user_id)
-        for key, value in snapshot.items():
-            query = query.is_(key, "null") if value is None else query.eq(
-                key, value if key == "status" else json.dumps(value))
-        result = query.execute()
+        raise HTTPException(403, "Pickup dates are managed by the registrar.")
+    query = db.table("requests").update(changes).eq("id", existing["id"]).eq("uid", user_id)
+    for key, value in snapshot.items():
+        query = query.is_(key, "null") if value is None else query.eq(
+            key, value if key == "status" else json.dumps(value))
+    result = query.execute()
     if not result.data:
         raise HTTPException(409, "This request changed or the pickup date is full. Reload and try again.")
     return result.data[0]
+

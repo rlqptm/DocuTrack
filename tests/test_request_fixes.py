@@ -8,7 +8,7 @@ import logging
 import sys
 import types
 import unittest
-from datetime import datetime, timedelta
+from datetime import date, datetime, timedelta
 from pathlib import Path
 from unittest.mock import patch
 from zoneinfo import ZoneInfo
@@ -398,24 +398,68 @@ class RequestFixTests(unittest.TestCase):
             rules.checked_pickup(self.db, row, {"date": chosen})
         self.assertEqual(caught.exception.status_code, 409)
 
-    def test_pickup_full_state_delegates_to_atomic_rpc(self):
-        chosen = self.pickup_day()
+    def test_student_cannot_reschedule_through_state_or_patch(self):
         self.row["status"] = "Ready for pickup"
         self.row["pickup"] = {"date": "2020-01-01"}
         self.db.rows["requests"] = [copy.deepcopy(self.row)]
-        self.db.rpc_result = [{**self.row, "pickup": {"date": chosen, "auto": False}}]
-        sync.save_state(self.state(self.incoming(pickup={"date": chosen, "at": 0, "auto": True})), self.claims)
-        name, params = self.db.rpc_call
-        self.assertEqual(name, "docutrack_book_pickup")
-        self.assertEqual(params["p_changes"]["pickup"]["date"], chosen)
-        self.assertFalse(params["p_changes"]["pickup"]["auto"])
-        self.assertEqual(params["p_expected"]["status"], "Ready for pickup")
+        payload = {"date": self.pickup_day()}
+        for action in [
+            lambda: sync.save_state(self.state(self.incoming(pickup=payload)), self.claims),
+            lambda: requests.update_request("R1", RequestPatchPayload(pickup=payload), self.claims),
+        ]:
+            with self.assertRaises(HTTPException) as caught:
+                action()
+            self.assertEqual(caught.exception.status_code, 403)
+        self.assertEqual(self.db.rows["requests"][0]["pickup"], {"date": "2020-01-01"})
 
-    def test_pickup_slot_taken_during_save_returns_409(self):
+    def test_direct_student_save_cannot_change_pickup(self):
         row = {**self.row, "status": "Ready for pickup"}
         with self.assertRaises(HTTPException) as caught:
             rules.save_student_changes(self.db, row, {"pickup": {"date": self.pickup_day()}}, "student1")
-        self.assertEqual(caught.exception.status_code, 409)
+        self.assertEqual(caught.exception.status_code, 403)
+
+    def test_overdue_cutoff_keeps_status_ready(self):
+        row = {**self.row, "status": "Ready for pickup", "pickup": {"date": "2026-12-04"}}
+        self.assertFalse(rules.is_overdue_pickup(row, date(2026, 12, 4)))
+        self.assertTrue(rules.is_overdue_pickup(row, date(2026, 12, 5)))
+        self.assertEqual(row["status"], "Ready for pickup")
+        self.assertFalse(rules.is_overdue_pickup({**row, "status": "Released"}, date(2026, 12, 5)))
+        for pickup in [None, {}, {"date": "invalid"}, {"date": "2026-12-06"}]:
+            self.assertFalse(rules.is_overdue_pickup({**row, "pickup": pickup}, date(2026, 12, 5)))
+
+    def test_overdue_notification_once_and_read_receipt_survives_reload(self):
+        row = {**self.row, "status": "Ready for pickup", "pickup": {"date": "2020-01-01"}}
+        self.db.rows["requests"] = [copy.deepcopy(row)]
+        sync.ensure_overdue_notifications([row])
+        first = copy.deepcopy(self.db.rows["notifs"][0])
+        self.assertEqual(first["uid"], row["uid"])
+        self.assertEqual(first["rid"], row["id"])
+        self.assertIn("still unclaimed", first["text"])
+        self.db.rows["notifs"][0]["read"] = True
+        sync.ensure_overdue_notifications([row])
+        self.assertEqual(len(self.db.rows["notifs"]), 1)
+        self.assertTrue(self.db.rows["notifs"][0]["read"])
+        self.assertEqual(self.db.rows["notifs"][0]["at"], first["at"])
+        self.assertEqual(self.db.rows["requests"], [row])
+
+    def test_loading_state_creates_one_reminder_without_changing_request(self):
+        self.row["status"] = "Ready for pickup"
+        self.row["pickup"] = {"date": "2020-01-01"}
+        self.db.rows["requests"] = [copy.deepcopy(self.row)]
+        first = sync.get_state(self.claims)
+        second = sync.get_state(self.claims)
+        self.assertEqual(len(first.notifs), 1)
+        self.assertEqual(len(second.notifs), 1)
+        self.assertEqual(first.notifs[0]["id"], second.notifs[0]["id"])
+        self.assertEqual(second.requests[0]["status"], "Ready for pickup")
+        self.assertEqual(second.requests[0]["pickup"]["date"], "2020-01-01")
+
+    def test_released_or_unscheduled_requests_have_no_overdue_notification(self):
+        sync.ensure_overdue_notifications([
+            {**self.row, "status": "Released", "pickup": {"date": "2020-01-01"}},
+            {**self.row, "status": "Ready for pickup", "pickup": None},
+        ])
+        self.assertEqual(self.db.rows.get("notifs", []), [])
 
     def test_upload_cannot_overwrite_an_existing_file(self):
         upload = UploadFile(io.BytesIO(b"%PDF-1.7 test"), filename="new.pdf", headers=Headers({"content-type": "application/pdf"}))
@@ -441,4 +485,5 @@ class RequestFixTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
 

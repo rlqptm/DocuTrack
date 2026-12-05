@@ -1,11 +1,34 @@
 from typing import Any, Dict
+import time
+from uuid import NAMESPACE_URL, uuid5
 from fastapi import APIRouter, Depends, File, Form, HTTPException, UploadFile
 from config import logger, supabase
 from schemas import AppStatePayload, NotificationReadPayload, FileUploadResponse, to_api_request, to_db_request
 from security import verify_bearer_token
-from request_rules import student_new_request, student_changes, save_student_changes
+from request_rules import is_overdue_pickup, student_new_request, student_changes, save_student_changes
 
 router = APIRouter(tags=["State & Files"])
+
+def ensure_overdue_notifications(rows):
+    notifications = []
+    for row in rows:
+        if not is_overdue_pickup(row):
+            continue
+        pickup_date = row["pickup"]["date"]
+        notifications.append({
+            "id": str(uuid5(NAMESPACE_URL, f"docutrack:unclaimed:{row['uid']}:{row['id']}:{pickup_date}")),
+            "to": "student", "uid": row["uid"], "rid": row["id"],
+            "text": f"Your {row['type']} ({row['id']}) is still unclaimed. Please visit the Registrar's Office during office hours. Bring a valid ID.",
+            "at": int(time.time() * 1000), "read": False,
+        })
+    if notifications:
+        try:
+            # A deterministic ID plus conflict-ignore is safe across reloads and server instances.
+            supabase.table("notifs").upsert(notifications, ignore_duplicates=True).execute()
+        except Exception:
+            # A notification failure must not hide the request list; retry on the next load.
+            logger.exception("Could not save overdue pickup reminders")
+
 
 @router.get("/api/state", response_model=AppStatePayload, tags=["State"], summary="Load application state (authenticated)")
 def get_state(claims: Dict[str, Any] = Depends(verify_bearer_token)):
@@ -21,7 +44,9 @@ def get_state(claims: Dict[str, Any] = Depends(verify_bearer_token)):
         req_query = req_query.eq("uid", user_id)
         notif_query = notif_query.eq("uid", user_id)
 
-    requests = [to_api_request(r) for r in req_query.execute().data]
+    request_rows = req_query.execute().data
+    ensure_overdue_notifications(request_rows)
+    requests = [to_api_request(r) for r in request_rows]
     notifs = notif_query.execute().data
     pickup_res = supabase.table("pickup_settings").select("*").eq("id", 1).execute().data
     default_pickup = {"days": list(range(1, 6)), "start": "08:00", "end": "16:00", "limit": 40, "closed": [], "extra": []}
@@ -157,5 +182,6 @@ def get_signed_file_url(path: str, claims: Dict[str, Any] = Depends(verify_beare
     except Exception as exc:
         logger.error(f"[EXTERNAL:SUPABASE-STORAGE] Signed URL failed for path={clean_path}: {exc}")
         raise HTTPException(status_code=502, detail="Failed to generate file download URL.")
+
 
 
