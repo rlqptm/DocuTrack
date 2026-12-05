@@ -110,3 +110,10 @@ All `/api/requests` CRUD endpoints (`POST`, `GET`, `PATCH`, `DELETE`) require a 
 2. Execute **`POST /api/auth/login`** with valid credentials and copy the returned `access_token`.
 3. Click the **Authorize** button at the top right of `/docs`, paste the `access_token`, and click **Authorize**.
 4. Test **`POST /api/requests`**, **`GET /api/requests`**, **`PATCH /api/requests/{request_id}`**, and **`DELETE /api/requests/{request_id}`** directly in Swagger UI while monitoring structured request logs in your terminal.
+
+
+## Unclaimed pickups
+
+The flow stays Ready for pickup → Released. From the day after the assigned pickup date (Asia/Manila), an uncollected request shows an Unclaimed notice. Students should visit the Registrar's Office during office hours with a valid ID. Students cannot reschedule; only the registrar records release after handing over the document. Existing pickup links show request details.
+
+One overdue notification per request/pickup date is generated when a student or registrar next loads application state. This is an in-app reminder, not a scheduled background email or push service. Reloading does not duplicate it or reset its read receipt. No database migration or additional request status is required. Registrar schedule changes leave already-overdue pickup dates intact.

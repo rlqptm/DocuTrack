@@ -697,6 +697,7 @@ function autoAssign(r) {
 function reflow() {
   let n = 0;
   S.requests.filter(r => r.status === 'Ready for pickup').forEach(r => {
+    if(isUnclaimed(r))return;
     if (r.pickup && isOpenDay(r.pickup.date) && countOn(r.pickup.date, r.id) < S.pickup.limit) return;
     const was = r.pickup?.date;
     autoAssign(r);
@@ -710,7 +711,7 @@ function reflow() {
 }
 function remind() {
   if (!S.user || isAdmin()) return 0; // each student's own device sends their reminder
-  const t = ymd(new Date(Date.now() + 86400000));
+  const t = philippineToday(new Date(Date.now() + 86400000));
   let n = 0;
   mine().forEach(r => {
     if (r.status === 'Ready for pickup' && r.pickup && r.pickup.date === t && !r.pickup.reminded) {
@@ -722,15 +723,6 @@ function remind() {
   });
   if (n) store.save();
   return n;
-}
-async function book(id, date) {
-  const r = S.requests.find(x => x.id === id);
-  if (!r || r.studentNo !== S.user.studentNo || r.status !== 'Ready for pickup') return;
-  if (!openDates(id, 30).includes(date)) { toast('That day is no longer available.'); return render(); }
-  r.pickup = { date, auto: false, at: Date.now() };
-  notify(`${r.studentName} chose pickup day ${fmtPickup(r.pickup)} for ${r.type} (${r.id}).`, 'admin', r.id);
-  notify(`Pickup day for ${r.id}: ${fmtPickup(r.pickup, true)}. Bring a valid ID.`, 'student', r.id);
-  await store.save(); location.hash = '#/r/' + r.id;
 }
 function editPickup(t) {
   const P = S.pickup, k = t.dataset.p;
@@ -822,7 +814,23 @@ function receiptPanel(request) {
     <p class="note">Saved only on this browser. This acknowledgment does not change the registrar’s release record.</p></section>`;
 }
 
+function philippineToday(now = new Date()) {
+  const parts=Object.fromEntries(new Intl.DateTimeFormat('en-US',{
+    timeZone:'Asia/Manila',year:'numeric',month:'2-digit',day:'2-digit'
+  }).formatToParts(now).map(part=>[part.type,part.value]));
+  return `${parts.year}-${parts.month}-${parts.day}`;
+}
+function isUnclaimed(request) {
+  const date=request.pickup?.date;
+  return request.status==='Ready for pickup' && typeof date==='string'
+    && /^\d{4}-\d{2}-\d{2}$/.test(date) && date < philippineToday();
+}
+const unclaimedBadge = request => isUnclaimed(request) ? uiBadge('Unclaimed','warning') : '';
+
 function requestGuidance(request, admin=false) {
+  if(isUnclaimed(request))return admin
+    ? 'Unclaimed: the scheduled pickup day has passed. Mark as Released only after handing over the document.'
+    : 'Your document is still unclaimed. Please visit the Registrar’s Office during office hours. Bring a valid ID.';
   if (admin) {
     const staffMessages = {
       Submitted: 'Open supporting files to review the student’s requirements.',
@@ -862,7 +870,7 @@ function badge(s) {
 
 function card(r) {
   return `<a class="card request-card" href="#/r/${r.id}"><span class="request-icon">${ICON.doc}</span><div class="request-content">
-    <div class="row"><span class="name">${esc(r.type)}</span>${badge(r.status)}</div>
+    <div class="row"><span class="name">${esc(r.type)}</span>${badge(r.status)}${unclaimedBadge(r)}</div>
     <div class="meta">${esc(r.id)}${isAdmin() ? ' &middot; ' + esc(r.studentName) : ''}</div>
     <p class="request-guidance">${esc(requestGuidance(r, isAdmin()))}</p>${r.status === 'Ready for pickup' && r.pickup ? `<p class="pickup-date">${ICON.event}<strong>Pickup: ${esc(fmtPickup(r.pickup, true))}</strong></p>` : ''}<div class="request-bottom"><span class="meta">Submitted ${fmt(r.history[0].at)}</span><span class="text-link">${isAdmin() ? 'Review request' : 'Track request'}</span></div>
   </div></a>`;
@@ -1000,7 +1008,7 @@ const views = {
         ${pwField('rc', 'confirm', 'new-password', 'Confirm password')}
         <p class="err"></p><button class="primary">Create account</button></form>${back}</main>`;
     if (authMode === 'forgot') return resetPreviewView();
-    return `${head}<main><h1 class="auth-title">Sign in</h1><p class="form-intro">Sign in to request school documents, track progress, and plan your pickup.</p>
+    return `${head}<main><h1 class="auth-title">Sign in</h1><p class="form-intro">Sign in to request school documents, track progress, and view pickup details.</p>
       <form data-form="login">
         <label for="le">Email</label><input id="le" name="email" type="email" placeholder="name@email.com" inputmode="email" required autocomplete="username" autocapitalize="none" spellcheck="false" aria-describedby="le-error">
         <p id="le-error" class="field-error">Enter a valid email address.</p>
@@ -1023,13 +1031,13 @@ const views = {
   },
 
   pickups() {
-    const P = S.pickup, today = ymd(new Date());
+    const P = S.pickup, today = philippineToday();
     const booked = S.requests.filter(r => r.status === 'Ready for pickup' && r.pickup).sort((a, b) => a.pickup.date.localeCompare(b.pickup.date) || a.studentName.localeCompare(b.studentName));
     const waiting = S.requests.filter(r => r.status === 'Ready for pickup' && !r.pickup);
     const body = [...new Set(booked.map(r => r.pickup.date))].map(d => {
       const l = booked.filter(r => r.pickup.date === d);
       return `<h3 class="grp">${esc(dayLabel(d))}<span>${l.length}/${P.limit}</span></h3>` + l.map(r => `<article class="collection-record"><a class="card" href="#/r/${r.id}">
-        <div class="row"><span class="name">${esc(r.studentName)}</span></div>
+        <div class="row"><span class="name">${esc(r.studentName)}</span>${unclaimedBadge(r)}</div>
         <div class="meta">${esc(r.type)} &middot; ${esc(r.id)}</div></a>` +
         (d <= today ? `<div class="btns"><button type="button" data-act="adv" data-id="${r.id}" data-s="Released">Mark as Released</button></div>` : '') + '</article>').join('');
     }).join('');
@@ -1055,28 +1063,19 @@ const views = {
       <button type="button" id="schedule-add-closed" class="secondary" data-act="adddate" data-k="closed">Add closed date</button></details></div>`, '#/pickups');
   },
 
-  book(id) {
-    const r = S.requests.find(x => x.id === id), P = S.pickup;
-    if (!r || isAdmin() || r.studentNo !== S.user.studentNo || r.status !== 'Ready for pickup') return shell('Pickup day', '<p class="empty">Pickup days are not available for this request.</p>', '#/');
-    const days = openDates(r.id);
-    if (!days.length) return shell('Pickup day', '<p class="empty">No pickup days are open yet.</p>', '#/');
-    const rows = days.map(d => {
-      const left = P.limit - countOn(d, r.id), cur = r.pickup && r.pickup.date === d;
-      return `<button type="button" class="pick ${cur ? 'on' : ''}" data-act="bpick" data-id="${r.id}" data-d="${d}"><span class="name">${esc(dayLabel(d))}</span><span class="meta">${cur ? 'Your day' : left + (left === 1 ? ' spot left' : ' spots left')}</span></button>`;
-    }).join('');
-    return shell('Pickup day', `<p class="info">${esc(r.type)} (${esc(r.id)}). Pickup hours ${t12(P.start)} to ${t12(P.end)}. Bring a valid ID. A representative also needs your authorization letter and their own ID.</p><div class="picks">${rows}</div>`, '#/');
-  },
+  // Preserve previously shared pickup links without offering rescheduling.
+  book(id) { return views.detail(id); },
 
   home() {
     if (isAdmin()) return shell('Dashboard', adminDash(), '#/');
     const list = mine().filter(isOpen);
     const ready = list.filter(r => r.status === 'Ready for pickup').length;
     const action = list.filter(r => r.status === 'Action needed').length;
-    const rows = list.map(r => `<a class="request-card dashboard-request-row" href="#/r/${r.id}"><div class="row"><span class="name">${esc(r.type)}</span>${badge(r.status)}</div><p class="request-reference">${esc(r.id)} · Submitted ${fmt(r.history[0].at)}</p><p class="request-guidance">${esc(requestGuidance(r, isAdmin()))}</p><ol class="request-progress" aria-label="Request milestones">${['Submitted', 'Under review', 'Processing', 'Ready for pickup'].map((status, i) => `<li class="${STEPS.indexOf(r.status) >= STEPS.indexOf(status) ? 'done' : ''}" ${r.status === status ? 'aria-current="step"' : ''}><span>${i + 1}</span>${status === 'Ready for pickup' ? 'Ready' : status}</li>`).join('')}</ol><span class="text-link">Track request</span></a>`).join('');
+    const rows = list.map(r => `<a class="request-card dashboard-request-row" href="#/r/${r.id}"><div class="row"><span class="name">${esc(r.type)}</span>${badge(r.status)}${unclaimedBadge(r)}</div><p class="request-reference">${esc(r.id)} · Submitted ${fmt(r.history[0].at)}</p><p class="request-guidance">${esc(requestGuidance(r, isAdmin()))}</p><ol class="request-progress" aria-label="Request milestones">${['Submitted', 'Under review', 'Processing', 'Ready for pickup'].map((status, i) => `<li class="${STEPS.indexOf(r.status) >= STEPS.indexOf(status) ? 'done' : ''}" ${r.status === status ? 'aria-current="step"' : ''}><span>${i + 1}</span>${status === 'Ready for pickup' ? 'Ready' : status}</li>`).join('')}</ol><span class="text-link">Track request</span></a>`).join('');
     return shell('My requests', `<div class="student-dashboard">
       <section class="dashboard-greeting workspace-intro"><div><p class="desk-label"><span class="desktop-school">Colegio de Montalban · </span>Student services</p><h2>Hello, ${esc(S.user.name.trim().split(/\s+/)[0])}.</h2><p>Request your documents here. We’ll keep the next step clear.</p></div><a class="btn dashboard-primary" href="#/new">${ICON.add}New request</a></section>
       ${(() => { const t = list.find(r => r.status === 'Action needed') || list.find(r => r.status === 'Ready for pickup'); return t ? `<a class="next-step${t.status === 'Action needed' ? ' is-action' : ''}" href="#/r/${t.id}"><strong>${t.status === 'Action needed' ? 'Action needed' : 'Ready for pickup'}</strong><span>${esc(t.type)}</span><span class="next-step-go">Open</span></a>` : ''; })()}
-      <nav class="task-shortcuts" aria-label="Student tasks"><a href="#/docs"><span class="document-symbol">${ICON.doc}</span><span><strong>Browse documents</strong><small>See fees and processing times</small></span></a><a href="#/pickups"><span class="document-symbol">${ICON.event}</span><span><strong>Plan your pickup</strong><small>See ready documents and collection dates</small></span></a></nav>
+      <nav class="task-shortcuts" aria-label="Student tasks"><a href="#/docs"><span class="document-symbol">${ICON.doc}</span><span><strong>Browse documents</strong><small>See fees and processing times</small></span></a><a href="#/pickups"><span class="document-symbol">${ICON.event}</span><span><strong>View your pickup</strong><small>See ready documents and collection dates</small></span></a></nav>
       <section class="register-metrics" aria-label="Your request overview">${statCard('Active requests',list.length,'info')}${statCard('Needs your attention',action,'warning')}${statCard('Ready for pickup',ready,'success')}</section>
       <section class="dashboard-panel active-panel" aria-label="Active requests"><div class="section-heading"><h2>Active requests</h2><a class="text-link" href="#/history">History</a></div>${rows || '<div class="empty"><h3>No active requests yet</h3><p>Start a request when you need a document. Its progress and next steps will appear here.</p></div>'}</section>
       </div>`, '#/');
@@ -1120,15 +1119,19 @@ const views = {
       const h = r.history.find(x => x.status === s);
       return `<li class="${h ? 'done' : ''}" ${r.status === s ? 'aria-current="step"' : ''}>${s}${h ? `<small>${fmt(h.at)}</small>` : ''}</li>`;
     }).join('');
-    const nextStep = requestGuidance(r, isAdmin());
+    const nextStep = isUnclaimed(r) && !isAdmin()
+      ? 'The scheduled pickup day has passed. Your document is still ready for collection.'
+      : requestGuidance(r, isAdmin());
     const head = `<div class="card request-summary"><dl>
       <dt>Document</dt><dd>${esc(r.type)}</dd>
       ${isAdmin() ? `<dt>Student</dt><dd>${esc(r.studentName)} (${esc(r.studentNo)})</dd>` : ''}
       <dt>Purpose</dt><dd>${esc(r.purpose)}</dd><dt>Copies</dt><dd>${r.copies}</dd>
-      <dt>Fee</dt><dd>${r.price == null ? 'Not set' : '&#8369;' + r.price.toFixed(2)}</dd>${r.pickup && r.status === 'Ready for pickup' ? `<dt>Pickup</dt><dd>${esc(fmtPickup(r.pickup, true))}</dd>` : ''}</dl>
-      <div>${badge(r.status)}</div>${r.denyReason ? `<p class="err">Reason: ${esc(r.denyReason)}</p>` : ''}</div>`;
+      <dt>Fee</dt><dd>${r.price == null ? 'Not set' : '&#8369;' + r.price.toFixed(2)}</dd>${r.pickup && r.status === 'Ready for pickup' ? `<dt>${isUnclaimed(r) ? 'Scheduled pickup' : 'Pickup'}</dt><dd>${esc(fmtPickup(r.pickup, true))}</dd>` : ''}</dl>
+      <div>${badge(r.status)}${unclaimedBadge(r)}</div>${r.denyReason ? `<p class="err">Reason: ${esc(r.denyReason)}</p>` : ''}</div>`;
     const pick = !isAdmin() && r.status === 'Ready for pickup'
-      ? (r.pickup ? `<div class="info">Pick up on <b>${esc(fmtPickup(r.pickup, true))}</b>. Bring a valid ID.</div><div class="btns"><a class="btn" href="#/book/${r.id}">Pick another day</a></div>`
+      ? (r.pickup ? (isUnclaimed(r)
+        ? `<div class="info">Your document is still unclaimed. Please visit the Registrar’s Office during office hours (${t12(S.pickup.start)} to ${t12(S.pickup.end)}). Bring a valid ID.</div>`
+        : `<div class="info">Pick up on <b>${esc(fmtPickup(r.pickup, true))}</b>. Bring a valid ID.</div>`)
         : '<div class="info">No pickup day is open yet. You will get an alert when the registrar sets one.</div>') : '';
     const cancel = !isAdmin() && ['Submitted', 'Under review', 'Action needed'].includes(r.status)
       ? `<button type="button" class="secondary danger" data-act="cancel" data-id="${r.id}">Cancel request</button>`
@@ -1576,7 +1579,7 @@ document.addEventListener('submit', async e => {
   }
 });
 
-const savedButtonActions = new Set(['bpick','adddate','deldate','cancel','rv','addreq','resetreq','delreq','approve','deny','adv']);
+const savedButtonActions = new Set(['adddate','deldate','cancel','rv','addreq','resetreq','delreq','approve','deny','adv']);
 let savedButtonPending = false, savedButtonConfirmed = false;
 async function runSavedButton(button, action) {
   if(savedButtonPending)return;
@@ -1629,7 +1632,7 @@ async function handleAppAction(e, saving = false) {
   else if (a === 'auth') { if (d.v === 'forgot') resetPreview = { step: 'email', email: '', code: '' }; authMode = d.v; if (d.v === 'in') location.hash = '#/'; render(); }
   else if (a === 'pushon') await enablePush(b);
   else if (a === 'pushoff') { dev.pushOn = false; saveDev(); render();toast('Notifications turned off.','success'); }
-  else if (a === 'bpick') await book(d.id, d.d);
+  else if (a === 'bpick') { location.hash='#/r/'+d.id; }
   else if (a === 'adddate') {
     const v = byId('d-' + d.k).value, other = d.k === 'closed' ? 'extra' : 'closed';
     if (!v) return toast('Pick a date first.');
@@ -1693,7 +1696,7 @@ async function handleAppAction(e, saving = false) {
     const r = S.requests.find(x => x.id === d.id);
     if (d.s === 'Ready for pickup') autoAssign(r);
     setStatus(r, d.s, d.s === 'Ready for pickup'
-      ? (r.pickup ? `${r.type} (${r.id}) is ready. Pick up on ${fmtPickup(r.pickup, true)}. You can choose another day in the app.` : `${r.type} (${r.id}) is ready for pickup. A pickup day will be set soon.`)
+      ? (r.pickup ? `${r.type} (${r.id}) is ready. Pick up on ${fmtPickup(r.pickup, true)}. Bring a valid ID when collecting your document.` : `${r.type} (${r.id}) is ready for pickup. A pickup day will be set soon.`)
       : `${r.type} (${r.id}): ${d.s}.`);
     await store.save(); render();toast(`Request marked ${d.s}.`,'success');
   }
@@ -1714,5 +1717,6 @@ seedDemoAccounts().then(boot).catch(error => {
 });
 setInterval(() => { if (remind()) { store.save(); render(); pushNew(); } }, 3600000);
 if ('serviceWorker' in navigator) navigator.serviceWorker.register('sw.js', { updateViaCache: 'none' }).then(registration => registration.update()).catch(() => {});
+
 
 
