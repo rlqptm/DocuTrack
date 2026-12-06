@@ -66,3 +66,29 @@ DROP FUNCTION IF EXISTS public.docutrack_pickup_capacity_guard();
 DROP FUNCTION IF EXISTS public.docutrack_book_pickup(text, uuid, jsonb, jsonb);
 NOTIFY pgrst, 'reload schema';
 ```
+
+
+
+## Swagger UI: submit supporting files
+
+Use `POST /api/requests/upload` for a multipart request with file pickers in Swagger UI. The web frontend keeps using the existing JSON `POST /api/requests`; its URL and payload are unchanged. No database migration or new dependency is required (`python-multipart` is already listed).
+
+1. Open `/docs`, use `POST /api/auth/login`, and copy the returned `access_token`.
+2. Click **Authorize** and enter the token (Swagger adds `Bearer`).
+3. Run `GET /api/state` to find the document ID and the current requirement IDs in `catalog[].reqs`.
+4. Open `POST /api/requests/upload` → **Try it out**. Enter `docId`, `purpose`, and `copies`.
+5. In `files`, select the supporting files. If Swagger shows one picker per item, use **Add string item** to add the next file picker. In `requirementIds`, enter one ID per file, comma-separated in the same order (a JSON array is also accepted). Repeat an ID for front/back images; map a clearance form to its own requirement ID.
+6. Students clear any generated example in `studentId` and leave it blank. A registrar supplies the student account UUID to submit on that student's behalf.
+7. Click **Execute**. A valid request returns **201** with the saved request and private-storage file references.
+
+Example mapping (replace these IDs with those in your database):
+
+```text
+id-requirement,id-requirement,clearance-requirement
+```
+
+This mapping represents front ID image, back ID image, and clearance form, in that file order. One PDF containing both ID sides uses one ID entry. Required and optional requirements, formats, per-file size limits, and student ownership are validated on the server. Identity, price, requirements, initial file states, and Submitted status are derived from the account/catalog. The form does not accept a client-selected status.
+
+Vercel Function request bodies are subject to the platform's aggregate payload limit (commonly 4.5 MB), including all files and multipart overhead. A request over that limit may receive 413 before FastAPI runs. Keep Swagger test files small; use separate uploads via `/api/files` followed by the JSON creation endpoint for larger combined submissions, while each individual upload still must fit the host limit.
+
+Failed uploads before request creation are cleaned up where storage is available. If request creation has already been attempted, uploaded objects are retained because a timed-out insert may have committed; this endpoint is not a cross-service database/storage transaction.
