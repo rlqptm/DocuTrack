@@ -2,6 +2,7 @@ from typing import Any, Dict
 import time
 from uuid import NAMESPACE_URL, uuid5
 from fastapi import APIRouter, Depends, File, Form, HTTPException, UploadFile
+from starlette.concurrency import run_in_threadpool
 from config import logger, supabase
 from schemas import AppStatePayload, NotificationReadPayload, FileUploadResponse, to_api_request, to_db_request
 from security import verify_bearer_token
@@ -117,11 +118,26 @@ def save_state(state: AppStatePayload, claims: Dict[str, Any] = Depends(verify_b
     return {"ok": True}
 
 
+async def checked_upload_content(file: UploadFile, max_bytes: int = 10 * 1048576):
+    """Check bytes before storage writes; the catalog can impose a smaller per-file limit."""
+    if file.content_type not in {"application/pdf", "image/jpeg", "image/png"}:
+        raise HTTPException(400, "Upload a PDF, JPG or PNG file.")
+    content = await file.read(max_bytes + 1)
+    if len(content) > max_bytes:
+        raise HTTPException(413, "The file exceeds the allowed size.")
+    if not content:
+        raise HTTPException(400, "The file is empty.")
+    signatures = {"application/pdf": b"%PDF-", "image/jpeg": b"\xff\xd8\xff", "image/png": b"\x89PNG\r\n\x1a\n"}
+    if not content.startswith(signatures[file.content_type]):
+        raise HTTPException(400, "The file contents do not match its PDF, JPG or PNG format.")
+    return content
+
+
 @router.post("/api/files", response_model=FileUploadResponse, tags=["Files"], summary="Upload file to private storage")
 async def upload_file(
     path: str = Form(...),
     fileId: str = Form(...),
-    file: UploadFile = File(...),
+    file: UploadFile = File(..., json_schema_extra={"type": "string", "format": "binary"}),
     claims: Dict[str, Any] = Depends(verify_bearer_token),
 ):
     clean_path = path.lstrip("/")
@@ -137,17 +153,11 @@ async def upload_file(
     parts = clean_path.split("/")
     if len(parts) != 4 or any(p in {"", ".", ".."} for p in parts) or parts[-1] != fileId or "\\" in clean_path or "%" in clean_path:
         raise HTTPException(400, "Invalid upload path or file reference.")
-    if file.content_type not in {"application/pdf", "image/jpeg", "image/png"}:
-        raise HTTPException(400, "Upload a PDF, JPG or PNG file.")
-    content = await file.read()
-    if not content:
-        raise HTTPException(400, "The file is empty.")
-    signatures = {"application/pdf": b"%PDF-", "image/jpeg": b"\xff\xd8\xff", "image/png": b"\x89PNG\r\n\x1a\n"}
-    if not content.startswith(signatures[file.content_type]):
-        raise HTTPException(400, "The file contents do not match its PDF, JPG or PNG format.")
+    content = await checked_upload_content(file)
     logger.info(f"[EXTERNAL:SUPABASE-STORAGE] Uploading {file.filename} ({len(content)}B) to {clean_path} by sub={user_id}")
     try:
-        supabase.storage.from_("docutrack-files").upload(
+        await run_in_threadpool(
+            supabase.storage.from_("docutrack-files").upload,
             path=clean_path,
             file=content,
             file_options={"content-type": file.content_type or "application/octet-stream", "upsert": "false"},
@@ -182,6 +192,7 @@ def get_signed_file_url(path: str, claims: Dict[str, Any] = Depends(verify_beare
     except Exception as exc:
         logger.error(f"[EXTERNAL:SUPABASE-STORAGE] Signed URL failed for path={clean_path}: {exc}")
         raise HTTPException(status_code=502, detail="Failed to generate file download URL.")
+
 
 
 
