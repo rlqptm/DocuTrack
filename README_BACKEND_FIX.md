@@ -91,4 +91,4 @@ This mapping represents front ID image, back ID image, and clearance form, in th
 
 Vercel Function request bodies are subject to the platform's aggregate payload limit (commonly 4.5 MB), including all files and multipart overhead. A request over that limit may receive 413 before FastAPI runs. Keep Swagger test files small; use separate uploads via `/api/files` followed by the JSON creation endpoint for larger combined submissions, while each individual upload still must fit the host limit.
 
-Failed uploads before request creation are cleaned up where storage is available. If request creation has already been attempted, uploaded objects are retained because a timed-out insert may have committed; this endpoint is not a cross-service database/storage transaction.
+Failed uploads before request creation are cleaned up where storage is available. If request creation has already been attempted, uploaded objects are retained because a timed-out insert may have committed; this endpoint is not a cross-service database/storage transaction
